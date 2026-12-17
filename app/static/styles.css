@@ -207,30 +207,6 @@ button {
   border-color: #aecbfa;
 }
 
-.sim-tabs-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
-  padding-top: 2px;
-}
-
-.sim-tabs-row.collapsed {
-  display: none;
-}
-
-.sim-chip {
-  background: #ffffff;
-  color: #1967d2;
-  border: 1px dashed #8ab4f8;
-  border-radius: 10px;
-  padding: 2px 7px;
-  font-size: 11px;
-}
-
-.sim-chip:hover {
-  background: #e8f0fe;
-}
-
 .chat-panel {
   display: flex;
   flex-direction: column;
@@ -243,24 +219,6 @@ button {
 
 .chat-panel.collapsed {
   display: none;
-}
-
-.quick-prompts {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-
-.chip {
-  background: #e8f0fe;
-  color: #1967d2;
-  border-radius: 12px;
-  padding: 3px 7px;
-  font-size: 11px;
-}
-
-.chip:hover {
-  background: #d2e3fc;
 }
 
 .transcript-strip {

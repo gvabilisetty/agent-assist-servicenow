@@ -1,48 +1,6 @@
 (function () {
   'use strict';
 
-  const SIMULATED_TABS = {
-    hsa: {
-      tabKey: 'hsa_4821',
-      tabType: 'HSA Account',
-      recordId: 'HSA *4821',
-      summary: 'Existing HSA Account with pending VisionCare reimbursement claim',
-      fields: {
-        account_number: 'HSA *4821',
-        total_balance: '$2,450.00',
-        account_status: 'Existing',
-        pending_claim: 'CLM-55410 ($320.00 VisionCare prescription eyeglasses - Awaiting itemized receipt)',
-      },
-      source: 'simulated',
-    },
-    ds: {
-      tabKey: 'ds_77821',
-      tabType: 'DS Account Details',
-      recordId: 'DS-77821',
-      summary: 'Separate Division DS Account — requires secondary OTP verification before disclosure',
-      fields: {
-        division: 'DS Account Details (Separate Division)',
-        separate_verification_required: 'Yes (6-digit SMS OTP)',
-        ds_balance: '$1,180.00',
-        ds_status: 'Active',
-      },
-      source: 'simulated',
-    },
-    card: {
-      tabKey: 'card_9910',
-      tabType: 'Card Status',
-      recordId: 'Card *9910',
-      summary: 'Replacement HSA Debit Card fulfillment status',
-      fields: {
-        card_last4: '9910',
-        card_status: 'In Transit',
-        carrier: 'USPS',
-        estimated_delivery: 'December 20',
-      },
-      source: 'simulated',
-    },
-  };
-
   const state = {
     sessionToken: '',
     profileKey: document.body.dataset.profileKey || 'multitab',
@@ -71,11 +29,8 @@
     toggleChatBtn: document.getElementById('toggle-chat-btn'),
     newCallBtn: document.getElementById('new-call-btn'),
     tabPills: document.getElementById('tab-pills'),
-    toggleSimTabsBtn: document.getElementById('toggle-sim-tabs-btn'),
     clearTabsBtn: document.getElementById('clear-tabs-btn'),
-    simTabsRow: document.getElementById('sim-tabs-row'),
     chatPanel: document.getElementById('chat-panel'),
-    quickPrompts: document.getElementById('quick-prompts'),
     transcriptStrip: document.getElementById('transcript-strip'),
     chatForm: document.getElementById('chat-form'),
     speakerRole: document.getElementById('speaker-role'),
@@ -110,7 +65,7 @@
     if (state.syncedTabs.size === 0) {
       const hint = document.createElement('span');
       hint.className = 'empty-hint';
-      hint.textContent = 'Open any Incident/Interaction in ServiceNow (or click + Mock Tab)';
+      hint.textContent = 'Open any Incident/Interaction in ServiceNow to sync context';
       els.tabPills.appendChild(hint);
       return;
     }
@@ -475,10 +430,6 @@
       els.toggleChatBtn.textContent = collapsed ? 'Chat' : 'Hide';
     });
 
-    els.toggleSimTabsBtn.addEventListener('click', function () {
-      els.simTabsRow.classList.toggle('collapsed');
-    });
-
     els.clearTabsBtn.addEventListener('click', async function () {
       state.syncedTabs.clear();
       state.activeTabKey = '';
@@ -493,17 +444,6 @@
         }
       } catch (_) {}
       setStatus('Cleared synced ServiceNow tabs', 'ready');
-    });
-
-    els.simTabsRow.addEventListener('click', function (evt) {
-      const btn = evt.target.closest('button[data-sim]');
-      if (!btn) {
-        return;
-      }
-      const preset = SIMULATED_TABS[btn.dataset.sim];
-      if (preset) {
-        addAndSyncTab(preset);
-      }
     });
 
     els.profileSelect.addEventListener('change', async function () {
@@ -526,16 +466,6 @@
 
     els.newCallBtn.addEventListener('click', function () {
       startNewConversation();
-    });
-
-    els.quickPrompts.addEventListener('click', function (evt) {
-      const btn = evt.target.closest('button[data-text]');
-      if (!btn) {
-        return;
-      }
-      const role = btn.dataset.role || 'END_USER';
-      const text = btn.dataset.text || '';
-      sendTurn(role, text);
     });
 
     els.chatForm.addEventListener('submit', function (evt) {

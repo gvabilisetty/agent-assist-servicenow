@@ -38,27 +38,15 @@
       <div class="context-header">
         <span class="context-title">Synced ServiceNow Tabs</span>
         <div class="context-actions">
-          <button type="button" id="toggle-sim-tabs-btn" class="link-btn">+ Mock Tab</button>
           <button type="button" id="clear-tabs-btn" class="link-btn">Clear</button>
         </div>
       </div>
       <div class="tab-pills" id="tab-pills">
-        <span class="empty-hint">Open any Incident/Interaction in ServiceNow (or click + Mock Tab)</span>
-      </div>
-      <div class="sim-tabs-row collapsed" id="sim-tabs-row">
-        <button type="button" class="sim-chip" data-sim="hsa">+ HSA *4821</button>
-        <button type="button" class="sim-chip" data-sim="ds">+ DS Account</button>
-        <button type="button" class="sim-chip" data-sim="card">+ Card *9910</button>
+        <span class="empty-hint">Open any Incident/Interaction in ServiceNow to sync context</span>
       </div>
     </section>
 
     <section class="chat-panel" id="chat-panel">
-      <div class="quick-prompts" id="quick-prompts">
-        <button type="button" class="chip" data-role="END_USER" data-text="Hi, can you check my open ServiceNow ticket and let me know the current status?">Ask: Open Ticket?</button>
-        <button type="button" class="chip" data-role="END_USER" data-text="Hi, my name is Abel Tuter and my DOB is May 14, 1988. Can you check my ticket, HSA balance, and replacement card status?">Ask: Cross-Tab Status</button>
-        <button type="button" class="chip" data-role="END_USER" data-text="I also need help checking my DS account details and pending claim.">Ask: DS Account</button>
-      </div>
-
       <div class="transcript-strip" id="transcript-strip" aria-live="polite"></div>
 
       <form class="composer" id="chat-form">
