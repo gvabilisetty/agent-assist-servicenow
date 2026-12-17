@@ -85,6 +85,7 @@ RATE_LIMIT_MAX_REQUESTS = 240
 RATE_LIMIT_WINDOW_SECONDS = 60
 TAB_CONTEXT_TTL_SECONDS = 1800
 MAX_TABS_PER_AGENT = 12
+MAX_TURNS_PER_CALL = 50
 MAX_TRACKED_AGENTS = 100
 MAX_CONTEXT_CONTENT_CHARS = 4000
 
@@ -149,6 +150,12 @@ _rate_buckets: dict[str, deque[float]] = defaultdict(deque)
 _tab_lock = threading.Lock()
 # Maps agent_user -> {"seq": int, "tabs": OrderedDict[tab_key, dict]}
 _agent_tab_store: OrderedDict[str, dict] = OrderedDict()
+# Maps agent_user -> active conversation dict (with bounded turn history)
+# so full browser refreshes (F5) re-attach cleanly without losing state.
+# TODO(security): Move _agent_tab_store and _active_call_store to shared
+# encrypted state (Redis/Firestore/Spanner) keyed by SSO-verified agent identity
+# before scaling beyond 1 prototype instance.
+_active_call_store: OrderedDict[str, dict] = OrderedDict()
 
 
 def _get_gcp_headers() -> dict[str, str]:
@@ -340,6 +347,62 @@ def _record_agent_tab(agent_user: str, tab_entry: dict) -> int:
     return entry["seq"]
 
 
+def _set_active_call(agent_user: str, call_record: dict) -> None:
+  with _tab_lock:
+    if agent_user not in _active_call_store and len(_active_call_store) >= MAX_TRACKED_AGENTS:
+      _active_call_store.popitem(last=False)
+    _active_call_store[agent_user] = call_record
+    _active_call_store.move_to_end(agent_user)
+
+
+def _get_active_call(agent_user: str) -> dict | None:
+  now = int(time.time())
+  with _tab_lock:
+    rec = _active_call_store.get(agent_user)
+    if not rec:
+      return None
+    if now - int(rec.get("updatedAt", rec.get("startedAt", 0))) > TAB_CONTEXT_TTL_SECONDS:
+      _active_call_store.pop(agent_user, None)
+      return None
+    return {
+        "conversationName": rec["conversationName"],
+        "profileKey": rec["profileKey"],
+        "conversationProfileName": rec["conversationProfileName"],
+        "endUserParticipant": rec["endUserParticipant"],
+        "humanAgentParticipant": rec["humanAgentParticipant"],
+        "startedAt": rec["startedAt"],
+        "turns": list(rec["turns"]),
+    }
+
+
+def _append_active_call_turn(participant: str, text: str, response_obj: dict) -> None:
+  now = int(time.time())
+  with _tab_lock:
+    for rec in _active_call_store.values():
+      if participant in (rec.get("endUserParticipant"), rec.get("humanAgentParticipant")):
+        role = "END_USER" if participant == rec.get("endUserParticipant") else "HUMAN_AGENT"
+        rec["turns"].append({
+            "role": role,
+            "participant": participant,
+            "text": text,
+            "response": response_obj,
+        })
+        if len(rec["turns"]) > MAX_TURNS_PER_CALL:
+          rec["turns"] = rec["turns"][-MAX_TURNS_PER_CALL:]
+        rec["updatedAt"] = now
+        return
+
+
+def _clear_active_call_by_name(conv_name: str) -> None:
+  with _tab_lock:
+    to_remove = [
+        user for user, rec in _active_call_store.items()
+        if rec.get("conversationName") == conv_name
+    ]
+    for user in to_remove:
+      _active_call_store.pop(user, None)
+
+
 @app.after_request
 def _apply_security_headers(resp: Response) -> Response:
   # TODO(security): 'unsafe-inline' is required in style-src only because
@@ -399,6 +462,24 @@ def register_session():
   })
 
 
+@app.route("/api/conversations/active", methods=["GET"])
+def get_active_conversation():
+  """Returns the active conversation & turn history for page-refresh recovery."""
+  if _is_rate_limited():
+    return jsonify({"error": "Rate limit exceeded"}), 429
+  if not _verify_session_token(_extract_session_token()):
+    return jsonify({"error": "Unauthorized"}), 401
+
+  agent_user = _sanitize_text(request.args.get("agentUser", "admin"), 64) or "admin"
+  if not AGENT_USER_RE.fullmatch(agent_user):
+    return jsonify({"error": "Invalid agentUser"}), 400
+
+  active = _get_active_call(agent_user)
+  if not active:
+    return jsonify({"active": False})
+  return jsonify({"active": True, **active})
+
+
 @app.route("/api/conversations/start", methods=["POST"])
 def start_conversation():
   if _is_rate_limited():
@@ -408,6 +489,9 @@ def start_conversation():
 
   data = request.get_json(silent=True) or {}
   profile_key = str(data.get("profileKey", DEFAULT_PROFILE_KEY)).strip()
+  agent_user = _sanitize_text(data.get("agentUser", "admin"), 64) or "admin"
+  if not AGENT_USER_RE.fullmatch(agent_user):
+    return jsonify({"error": "Invalid agentUser"}), 400
   profile_cfg = ALLOWED_PROFILES.get(profile_key)
   if not profile_cfg:
     return jsonify({"error": "Invalid profileKey"}), 400
@@ -441,12 +525,25 @@ def start_conversation():
 
   end_user = json.loads(eu_raw.decode("utf-8"))
   human_agent = json.loads(ha_raw.decode("utf-8"))
-  return jsonify({
+  now = int(time.time())
+  call_record = {
       "conversationName": conv_name,
       "profileKey": profile_key,
       "conversationProfileName": profile_name,
       "endUserParticipant": end_user.get("name", ""),
       "humanAgentParticipant": human_agent.get("name", ""),
+      "startedAt": now,
+      "updatedAt": now,
+      "turns": [],
+  }
+  _set_active_call(agent_user, call_record)
+  return jsonify({
+      "conversationName": conv_name,
+      "profileKey": profile_key,
+      "conversationProfileName": profile_name,
+      "endUserParticipant": call_record["endUserParticipant"],
+      "humanAgentParticipant": call_record["humanAgentParticipant"],
+      "startedAt": now,
   })
 
 
@@ -611,6 +708,10 @@ def send_message():
   status, raw, _ = _call_dialogflow("POST", f"v2beta1/{participant}:analyzeContent", payload)
   if status >= 400:
     return jsonify({"error": "Failed to analyze message"}), status if 400 <= status < 500 else 502
+  try:
+    _append_active_call_turn(participant, text, json.loads(raw.decode("utf-8")))
+  except Exception:
+    logger.warning("Could not cache turn for refresh replay")
   return Response(raw, status=200, mimetype="application/json")
 
 
@@ -649,6 +750,7 @@ def complete_conversation():
     return jsonify({"error": "Invalid conversation"}), 400
 
   status, _, _ = _call_dialogflow("POST", f"v2beta1/{conv_name}:complete", b"{}")
+  _clear_active_call_by_name(conv_name)
   if status >= 400:
     return jsonify({"error": "Failed to complete conversation"}), 502
   return jsonify({"completed": True})

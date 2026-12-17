@@ -15,6 +15,9 @@
     connectorInitialized: false,
     busy: false,
     msgCounter: 0,
+    startedAt: 0,
+    pendingReplayTurns: [],
+    replayedConversationName: '',
     lastPollSeq: 0,
     syncedTabs: new Map(),
     activeTabKey: '',
@@ -50,14 +53,18 @@
     }
   }
 
+  function updateTimerDisplay() {
+    const elapsed = state.startedAt
+      ? Math.max(0, Math.floor(Date.now() / 1000) - state.startedAt)
+      : 0;
+    const mins = String(Math.floor(elapsed / 60)).padStart(2, '0');
+    const secs = String(elapsed % 60).padStart(2, '0');
+    els.timer.textContent = mins + ':' + secs;
+  }
+
   function startSessionTimer() {
-    let elapsed = 0;
-    window.setInterval(function () {
-      elapsed += 1;
-      const mins = String(Math.floor(elapsed / 60)).padStart(2, '0');
-      const secs = String(elapsed % 60).padStart(2, '0');
-      els.timer.textContent = mins + ':' + secs;
-    }, 1000);
+    updateTimerDisplay();
+    window.setInterval(updateTimerDisplay, 1000);
   }
 
   function renderSyncedTabs() {
@@ -156,6 +163,50 @@
     });
   }
 
+  function dispatchTurnEvents(role, participant, text, response) {
+    state.msgCounter += 1;
+    const msgObj = (response && response.message) || {};
+    const msgName =
+      msgObj.name || state.conversationName + '/messages/local-' + state.msgCounter;
+
+    dispatchBusEvent('new-message-received', {
+      name: msgName,
+      content: text,
+      languageCode: 'en-US',
+      participant: participant,
+      participantRole: role,
+      createTime: msgObj.createTime || new Date().toISOString(),
+      sendTime: msgObj.sendTime || new Date().toISOString(),
+    });
+
+    dispatchBusEvent('analyze-content-response-received', {
+      conversationName: state.conversationName,
+      payload: {
+        response: response,
+        participant: { name: participant, role: role },
+      },
+    });
+  }
+
+  function replayPendingTurns() {
+    if (
+      !state.conversationName ||
+      !state.pendingReplayTurns.length ||
+      state.replayedConversationName === state.conversationName
+    ) {
+      return;
+    }
+    state.replayedConversationName = state.conversationName;
+    const turns = state.pendingReplayTurns.slice();
+    state.pendingReplayTurns = [];
+    window.setTimeout(function () {
+      turns.forEach(function (t) {
+        dispatchTurnEvents(t.role, t.participant, t.text, t.response || {});
+      });
+      setStatus('Resumed active call after refresh (' + turns.length + ' turns restored)', 'ready');
+    }, 150);
+  }
+
   function broadcastActiveConversation() {
     if (!state.conversationName || !state.connectorInitialized) {
       return;
@@ -175,6 +226,7 @@
     dispatchBusEvent('active-conversation-selected', {
       conversationName: state.conversationName,
     });
+    replayPendingTurns();
   }
 
   async function ingestTabsIntoConversation(tabsToIngest) {
@@ -254,12 +306,17 @@
 
       const created = await apiJson('/api/conversations/start', {
         profileKey: state.profileKey,
+        agentUser: state.agentUser,
       });
       state.conversationName = created.conversationName;
       state.profileName = created.conversationProfileName || state.profileName;
       state.endUserParticipant = created.endUserParticipant;
       state.humanAgentParticipant = created.humanAgentParticipant;
+      state.startedAt = created.startedAt || Math.floor(Date.now() / 1000);
       state.msgCounter = 0;
+      state.pendingReplayTurns = [];
+      state.replayedConversationName = '';
+      updateTimerDisplay();
 
       broadcastActiveConversation();
 
@@ -297,28 +354,7 @@
         text: trimmed,
       });
 
-      state.msgCounter += 1;
-      const msgObj = response.message || {};
-      const msgName =
-        msgObj.name || state.conversationName + '/messages/local-' + state.msgCounter;
-
-      dispatchBusEvent('new-message-received', {
-        name: msgName,
-        content: trimmed,
-        languageCode: 'en-US',
-        participant: participant,
-        participantRole: role,
-        createTime: msgObj.createTime || new Date().toISOString(),
-        sendTime: msgObj.sendTime || new Date().toISOString(),
-      });
-
-      dispatchBusEvent('analyze-content-response-received', {
-        conversationName: state.conversationName,
-        payload: {
-          response: response,
-          participant: { name: participant, role: role },
-        },
-      });
+      dispatchTurnEvents(role, participant, trimmed, response);
 
       setStatus('Guidance updated from Companion Agent', 'ready');
     } catch (err) {
@@ -486,6 +522,30 @@
       state.allowedParentOrigin = session.allowedParentOrigin || state.allowedParentOrigin;
       els.profileSelect.value = state.profileKey;
 
+      const active = await apiRequest(
+        'GET',
+        '/api/conversations/active?agentUser=' + encodeURIComponent(state.agentUser)
+      ).catch(function () {
+        return { active: false };
+      });
+
+      if (active && active.active && active.conversationName) {
+        state.profileKey = active.profileKey || state.profileKey;
+        state.profileName = active.conversationProfileName || state.profileName;
+        els.profileSelect.value = state.profileKey;
+        state.conversationName = active.conversationName;
+        state.endUserParticipant = active.endUserParticipant;
+        state.humanAgentParticipant = active.humanAgentParticipant;
+        state.startedAt = active.startedAt || Math.floor(Date.now() / 1000);
+        state.pendingReplayTurns = Array.isArray(active.turns) ? active.turns : [];
+        state.replayedConversationName = '';
+        updateTimerDisplay();
+        els.transcriptStrip.replaceChildren();
+        state.pendingReplayTurns.forEach(function (t) {
+          appendTranscriptRow(t.role, t.text);
+        });
+      }
+
       setStatus('Loading Google Agent Assist UI Modules...', 'loading');
       const loaded = await waitForUiModules(10000);
       if (!loaded) {
@@ -503,7 +563,14 @@
         }
       }, 800);
 
-      await startNewConversation();
+      if (active && active.active && active.conversationName) {
+        broadcastActiveConversation();
+        if (!state.pendingReplayTurns.length) {
+          setStatus('Resumed active call after refresh', 'ready');
+        }
+      } else {
+        await startNewConversation();
+      }
       await pollServiceNowTabs();
       window.setInterval(pollServiceNowTabs, 1500);
     } catch (err) {
