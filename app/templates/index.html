@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Companion Agent — ServiceNow OpenFrame</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script defer src="https://www.gstatic.com/agent-assist-ui-modules/{{ ui_modules_channel }}/common.js"></script>
+  <script defer src="https://www.gstatic.com/agent-assist-ui-modules/{{ ui_modules_channel }}/companion_agent.js"></script>
+  <script defer src="/static/app.js"></script>
+</head>
+<body
+  data-profile="{{ conversation_profile_name }}"
+  data-profile-key="{{ default_profile_key }}"
+  data-parent-origin="{{ allowed_frame_ancestor }}"
+>
+  <div class="app-shell">
+    <header class="top-bar">
+      <div class="title-group">
+        <span class="status-dot" id="status-dot" aria-hidden="true"></span>
+        <span class="app-title">Companion</span>
+        <span class="timer-pill" id="session-timer" title="Proves OpenFrame stays alive across ServiceNow tabs">00:00</span>
+      </div>
+      <div class="header-actions">
+        <select id="profile-select" class="profile-select" aria-label="Companion workflow profile">
+          {% for key, cfg in profiles.items() %}
+          <option value="{{ key }}">{{ cfg.label }}</option>
+          {% endfor %}
+        </select>
+        <button type="button" id="toggle-chat-btn" class="btn-secondary">Hide</button>
+        <button type="button" id="new-call-btn" class="btn-primary">New Call</button>
+      </div>
+    </header>
+
+    <div class="status-banner" id="status-banner">Initializing Companion Agent...</div>
+
+    <section class="context-bar" id="context-bar" aria-label="Synced ServiceNow tab context">
+      <div class="context-header">
+        <span class="context-title">Synced ServiceNow Tabs</span>
+        <div class="context-actions">
+          <button type="button" id="toggle-sim-tabs-btn" class="link-btn">+ Mock Tab</button>
+          <button type="button" id="clear-tabs-btn" class="link-btn">Clear</button>
+        </div>
+      </div>
+      <div class="tab-pills" id="tab-pills">
+        <span class="empty-hint">Open any Incident/Interaction in ServiceNow (or click + Mock Tab)</span>
+      </div>
+      <div class="sim-tabs-row collapsed" id="sim-tabs-row">
+        <button type="button" class="sim-chip" data-sim="hsa">+ HSA *4821</button>
+        <button type="button" class="sim-chip" data-sim="ds">+ DS Account</button>
+        <button type="button" class="sim-chip" data-sim="card">+ Card *9910</button>
+      </div>
+    </section>
+
+    <section class="chat-panel" id="chat-panel">
+      <div class="quick-prompts" id="quick-prompts">
+        <button type="button" class="chip" data-role="END_USER" data-text="Hi, can you check my open ServiceNow ticket and let me know the current status?">Ask: Open Ticket?</button>
+        <button type="button" class="chip" data-role="END_USER" data-text="Hi, my name is Abel Tuter and my DOB is May 14, 1988. Can you check my ticket, HSA balance, and replacement card status?">Ask: Cross-Tab Status</button>
+        <button type="button" class="chip" data-role="END_USER" data-text="I also need help checking my DS account details and pending claim.">Ask: DS Account</button>
+      </div>
+
+      <div class="transcript-strip" id="transcript-strip" aria-live="polite"></div>
+
+      <form class="composer" id="chat-form">
+        <select id="speaker-role" class="role-select" aria-label="Speaker role">
+          <option value="END_USER">Customer</option>
+          <option value="HUMAN_AGENT">Advocate</option>
+        </select>
+        <input
+          type="text"
+          id="chat-input"
+          class="chat-input"
+          placeholder="Type mock Customer or Advocate turn..."
+          maxlength="2000"
+          autocomplete="off"
+          required
+        />
+        <button type="submit" id="send-btn" class="btn-primary">Send</button>
+      </form>
+    </section>
+
+    <main class="companion-host" id="companion-host">
+      <agent-assist-companion-agent
+        channel="chat"
+        reactive-api="ANALYZE_CONTENT"
+      ></agent-assist-companion-agent>
+    </main>
+  </div>
+</body>
+</html>

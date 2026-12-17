@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Secrets & local env configs
+.env
+.env.*
+!.env.example
+*tokens*.json
+*secret*
+cloud_run_env.yaml
+*.pem
+*.key
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/

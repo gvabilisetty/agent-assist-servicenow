@@ -1,0 +1,205 @@
+{
+  "displayName": "ServiceNow Multi-Tab Context Guide",
+  "description": "Guides a Member Advocate using live context carried automatically from open ServiceNow workspace tabs (Incidents, Interactions, Accounts/HSA/FSA, DS Account Details, and Card Status) across tab switches.",
+  "rootStepId": "step_tab_intake_and_auth",
+  "steps": [
+    {
+      "id": "step_tab_intake_and_auth",
+      "title": "Active ServiceNow Tab Review & High-Level Authorization",
+      "subtitle": "Review synced ServiceNow tab context and complete high-level caller authorization before sharing account details.",
+      "type": "INFORMATION_COLLECTION",
+      "actions": [
+        {
+          "title": "Review Synced Tab Context & Verify Caller",
+          "humanAgentAction": {
+            "informationCollectionAction": {
+              "displayDetails": {
+                "content": "**Synced ServiceNow Tab Context:** Check the ingested ServiceNow tab context for the active **Record/Incident Number**, **Caller/Member Name**, **Priority/Status**, **Account/Balance**, and **Card Status**.\n* Do NOT ask the caller to repeat ticket or record details already visible in the synced ServiceNow tab context.\n* Complete **high-level authorization** first (confirm caller's full name and verification detail) before disclosing sensitive account or claim details.\n* Classify `inquiry_track` as `standard_record` (ServiceNow Incident / Interaction / standard HSA or FSA account), `ds_account` (DS Account Details division requiring separate verification), or `card_status` (debit card fulfillment / delivery status).",
+                "enableMarkdown": true
+              },
+              "messageSuggestionConfig": {
+                "content": "Thank you for calling. I see your record pulled up on my screen—before I share any account details, could you please confirm your full name and date of birth so I can complete quick verification?",
+                "verbatim": false
+              },
+              "variables": [
+                {
+                  "name": "caller_name",
+                  "description": "Caller or member full name from the synced ServiceNow tab context or conversation.",
+                  "stringType": {}
+                },
+                {
+                  "name": "active_record_number",
+                  "description": "Active ServiceNow record ID (e.g., INC number, IMS interaction number, or Account ID) from synced tab context.",
+                  "stringType": {}
+                },
+                {
+                  "name": "inquiry_track",
+                  "description": "Type of inquiry: 'standard_record', 'ds_account', or 'card_status'.",
+                  "enumType": {
+                    "values": [
+                      "standard_record",
+                      "ds_account",
+                      "card_status"
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "transitions": [
+        {
+          "targetStepId": "step_ds_separate_auth",
+          "condition": {
+            "variableCondition": "inquiry_track = ds_account"
+          }
+        },
+        {
+          "targetStepId": "step_card_status_update",
+          "condition": {
+            "variableCondition": "inquiry_track = card_status"
+          }
+        },
+        {
+          "targetStepId": "step_standard_record_guidance",
+          "condition": {
+            "variableCondition": "inquiry_track = standard_record"
+          }
+        }
+      ]
+    },
+    {
+      "id": "step_ds_separate_auth",
+      "title": "DS Account Separate Division Verification",
+      "subtitle": "Complete secondary authentication required for DS Account Details division.",
+      "type": "INFORMATION_COLLECTION",
+      "actions": [
+        {
+          "title": "Confirm DS Division Verification",
+          "humanAgentAction": {
+            "informationCollectionAction": {
+              "displayDetails": {
+                "content": "**DS Account Division Policy:** DS Account Details belongs to a separate division and requires **secondary verification** (such as a one-time passcode or DS account identifier) in addition to high-level call authorization.\n* Reference any details synced from the **DS Account** ServiceNow tab without losing details already synced from earlier tabs (e.g., Incident or HSA tabs).",
+                "enableMarkdown": true
+              },
+              "messageSuggestionConfig": {
+                "content": "Because this involves your DS account, I need to complete one quick additional verification step before I can review those account details—could you confirm the one-time verification code sent to your phone?",
+                "verbatim": false
+              },
+              "variables": [
+                {
+                  "name": "ds_verification_confirmed",
+                  "description": "Whether secondary DS division verification succeeded ('yes' or 'no').",
+                  "enumType": {
+                    "values": [
+                      "yes",
+                      "no"
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "transitions": [
+        {
+          "targetStepId": "step_multi_tab_resolution"
+        }
+      ]
+    },
+    {
+      "id": "step_card_status_update",
+      "title": "Debit Card Status & Delivery Guidance",
+      "subtitle": "Share real-time card status (Requested, In Transit, or Delivered) from synced tab context.",
+      "type": "INFORMATIONAL_MESSAGE",
+      "actions": [
+        {
+          "title": "Deliver Card Status Update",
+          "humanAgentAction": {
+            "informationalResponseAction": {
+              "displayDetails": {
+                "content": "**Card Status Guidance:** Use the card details synced from the ServiceNow tab context (card last 4 digits, fulfillment status such as **Requested**, **In Transit**, or **Delivered**, and estimated delivery date) to give a clear, accurate status update.\n* Also cross-reference any open Incident or Account balance already synced from previous tabs.",
+                "enableMarkdown": true
+              },
+              "messageSuggestionConfig": {
+                "content": "I checked your replacement card status on your account and can confirm where it currently stands in delivery along with the estimated arrival details.",
+                "verbatim": false
+              }
+            }
+          }
+        }
+      ],
+      "transitions": [
+        {
+          "targetStepId": "step_multi_tab_resolution"
+        }
+      ]
+    },
+    {
+      "id": "step_standard_record_guidance",
+      "title": "Cross-Tab Record & Account Guidance",
+      "subtitle": "Respond using accumulated details across all visited ServiceNow tabs.",
+      "type": "INFORMATIONAL_MESSAGE",
+      "actions": [
+        {
+          "title": "Share Grounded Multi-Tab Update",
+          "humanAgentAction": {
+            "informationalResponseAction": {
+              "displayDetails": {
+                "content": "**Cross-Tab Guidance:** Synthesize the details carried over from ALL visited ServiceNow tabs (Incident/Interaction number, Short Description, State/Priority, Caller, Account numbers, Balances, and Claims) to address the caller's question accurately.\n* Highlight exact ticket numbers, balances, or statuses from the synced context so the advocate does not need to switch back across tabs.",
+                "enableMarkdown": true
+              },
+              "messageSuggestionConfig": {
+                "content": "Thanks for verifying your information. Looking at your record and account details, here is the latest status and what we need to do next.",
+                "verbatim": false
+              }
+            }
+          }
+        }
+      ],
+      "transitions": [
+        {
+          "targetStepId": "step_multi_tab_resolution"
+        }
+      ]
+    },
+    {
+      "id": "step_multi_tab_resolution",
+      "title": "Multi-Tab Wrap-Up & ServiceNow Work Notes",
+      "subtitle": "Confirm resolution and log combined multi-tab context back to ServiceNow.",
+      "type": "MANUAL_ACTION",
+      "actions": [
+        {
+          "title": "Review & Save ServiceNow Work Notes",
+          "humanAgentAction": {
+            "manualExternalSystemAction": {
+              "displayDetails": {
+                "content": "**Wrap-Up Checklist:**\n* Verify all records touched across ServiceNow tabs (Incident / Interaction / Accounts / DS Account / Card) are accurately documented.\n* Save structured work notes (Record ID, Verification Status, Actions Taken, and Next Steps) to the active ServiceNow ticket.",
+                "enableMarkdown": true
+              },
+              "variables": [
+                {
+                  "name": "servicenow_notes_saved",
+                  "description": "True once work notes summarizing the multi-tab resolution have been saved in ServiceNow.",
+                  "booleanType": {}
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "transitions": [
+        {
+          "targetStepId": "end"
+        }
+      ]
+    },
+    {
+      "id": "end",
+      "title": "End Workflow",
+      "type": "END_WORKFLOW"
+    }
+  ]
+}
