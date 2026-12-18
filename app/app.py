@@ -1,19 +1,25 @@
-"""ServiceNow OpenFrame + Google Companion Agent Multi-Tab Context BFF.
+"""ServiceNow OpenFrame + Google Companion Agent Multi-Platform & CXone Bridge BFF.
 
-Runs as a Backend-for-Frontend (BFF) hosting Google's official
-<agent-assist-companion-agent> UI Module inside ServiceNow OpenFrame while
-keeping all Google Cloud credentials strictly server-side behind /uim-proxy
-and carrying live ServiceNow workspace tab context into Dialogflow via
-Conversations.IngestContextReferences.
+Runs as a Backend-for-Frontend (BFF) hosting:
+1. `/`       — Google's official <agent-assist-companion-agent> UI Module inside
+               ServiceNow OpenFrame with queue call pickup, platform badges
+               (WEX / Core FTPS / CYC / DS), live multi-tab context sync, and
+               refresh recovery.
+2. `/cxone`  — Separate-window softphone simulator (live microphone voice +
+               pre-call IVR metadata + Call Ref # correlation + hang-up).
+3. `/api/pubsub/dialogflow-events` — Production-ready Cloud Pub/Sub push webhook
+               for real SBC SIPREC or CCaaS Agent Assist Hub integrations.
 
 TODO(security): This prototype issues ephemeral HMAC-signed session tokens for
-testing inside a ServiceNow Personal Developer Instance (PDI) and uses a shared
-SERVICENOW_BRIDGE_TOKEN header for ServiceNow Script Include pushes. Before any
-production deployment, replace anonymous session issuance with enterprise SSO /
-OIDC JWT validation, authenticate ServiceNow server-to-server calls via OAuth 2.0
-or mTLS, and bind conversations strictly to the authenticated agent identity.
+testing inside a ServiceNow Personal Developer Instance (PDI) and uses shared
+tokens for ServiceNow Script Include / Pub/Sub webhooks. Before any production
+deployment, replace anonymous session issuance with enterprise SSO / OIDC JWT
+validation, authenticate ServiceNow & Pub/Sub calls via OAuth 2.0 / OIDC JWTs,
+move in-memory state to Redis/Firestore/Spanner, and bind conversations strictly
+to the authenticated agent identity.
 """
 
+import base64
 from collections import OrderedDict, defaultdict, deque
 import hashlib
 import hmac
@@ -56,7 +62,6 @@ ALLOWED_FRAME_ANCESTOR = os.environ.get("ALLOWED_FRAME_ANCESTOR", "").strip()
 if not re.fullmatch(r"https://[A-Za-z0-9.-]+(?::\d+)?", ALLOWED_FRAME_ANCESTOR):
   raise ValueError("ALLOWED_FRAME_ANCESTOR must be a valid https:// origin")
 
-# Strict server-side allowlist of selectable conversation profiles (prevents IDOR/SSRF).
 ALLOWED_PROFILES = {
     "multitab": {
         "id": DEFAULT_PROFILE_ID,
@@ -81,13 +86,14 @@ DEFAULT_PROFILE_KEY = "multitab"
 CONVERSATION_PROFILE_NAME = ALLOWED_PROFILES[DEFAULT_PROFILE_KEY]["name"]
 
 SESSION_TTL_SECONDS = 3600
-RATE_LIMIT_MAX_REQUESTS = 240
+RATE_LIMIT_MAX_REQUESTS = 360
 RATE_LIMIT_WINDOW_SECONDS = 60
 TAB_CONTEXT_TTL_SECONDS = 1800
 MAX_TABS_PER_AGENT = 12
 MAX_TURNS_PER_CALL = 50
 MAX_TRACKED_AGENTS = 100
 MAX_CONTEXT_CONTENT_CHARS = 4000
+ALLOWED_PINDROP_RISKS = frozenset({"Low", "Medium", "High"})
 
 
 def _load_session_secret() -> bytes:
@@ -103,6 +109,7 @@ def _load_session_secret() -> bytes:
 
 SESSION_SECRET = _load_session_secret()
 SERVICENOW_BRIDGE_TOKEN = os.environ.get("SERVICENOW_BRIDGE_TOKEN", "").strip()
+PUBSUB_VERIFICATION_TOKEN = os.environ.get("PUBSUB_VERIFICATION_TOKEN", "").strip()
 
 ALLOWED_PROXY_PATH_RE = re.compile(
     r"^v2beta1/projects/"
@@ -141,25 +148,19 @@ CONVERSATION_NAME_RE = re.compile(
 )
 TAB_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 AGENT_USER_RE = re.compile(r"^[A-Za-z0-9_.@-]{1,64}$")
+CALL_REF_RE = re.compile(r"^[A-Za-z0-9_.-]{1,48}$")
 
 app = Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"] = 256 * 1024  # 256 KB max request body
+app.config["MAX_CONTENT_LENGTH"] = 256 * 1024
 
 _gcp_credentials = None
 _rate_buckets: dict[str, deque[float]] = defaultdict(deque)
 _tab_lock = threading.Lock()
-# Maps agent_user -> {"seq": int, "tabs": OrderedDict[tab_key, dict]}
 _agent_tab_store: OrderedDict[str, dict] = OrderedDict()
-# Maps agent_user -> active conversation dict (with bounded turn history)
-# so full browser refreshes (F5) re-attach cleanly without losing state.
-# TODO(security): Move _agent_tab_store and _active_call_store to shared
-# encrypted state (Redis/Firestore/Spanner) keyed by SSO-verified agent identity
-# before scaling beyond 1 prototype instance.
 _active_call_store: OrderedDict[str, dict] = OrderedDict()
 
 
 def _get_gcp_headers() -> dict[str, str]:
-  """Returns server-side GCP Bearer auth headers without exposing tokens."""
   global _gcp_credentials
   if _gcp_credentials is None:
     _gcp_credentials, _ = google.auth.default(
@@ -222,6 +223,15 @@ def _verify_sn_bridge_token() -> tuple[bool, int, str]:
   return True, 200, ""
 
 
+def _verify_pubsub_token() -> tuple[bool, int, str]:
+  if not PUBSUB_VERIFICATION_TOKEN:
+    return False, 503, "Pub/Sub verification token is not configured"
+  provided = request.headers.get("X-PubSub-Token", "").strip()
+  if not provided or not hmac.compare_digest(provided, PUBSUB_VERIFICATION_TOKEN):
+    return False, 401, "Invalid Pub/Sub token"
+  return True, 200, ""
+
+
 def _is_rate_limited() -> bool:
   client_ip = request.headers.get("X-Forwarded-For", request.remote_addr or "unknown")
   client_ip = client_ip.split(",")[0].strip()
@@ -266,8 +276,23 @@ def _sanitize_text(val: object, max_len: int) -> str:
   return text[:max_len]
 
 
+def _detect_platform(summary: str, fields: dict) -> str:
+  blob = " ".join([summary] + [str(v) for v in (fields or {}).values()])
+  if re.search(r"\bWEX\b", blob, re.IGNORECASE):
+    return "WEX"
+  if re.search(r"\bFTPS\b|Core\s*\(FTPS\)", blob, re.IGNORECASE):
+    return "FTPS"
+  if re.search(r"\bCYC\b|ConnectYourCare", blob, re.IGNORECASE):
+    return "CYC"
+  if re.search(r"\bDS\s+Account\b|\bDS-\d+", blob, re.IGNORECASE):
+    return "DS"
+  return ""
+
+
 def _format_tab_content(tab: dict) -> str:
   parts = [f"ServiceNow Tab [{tab['tabType']}]"]
+  if tab.get("platform"):
+    parts.append(f"Platform={tab['platform']}")
   if tab.get("recordId"):
     parts.append(f"Record={tab['recordId']}")
   if tab.get("summary"):
@@ -276,8 +301,7 @@ def _format_tab_content(tab: dict) -> str:
   for k, v in fields.items():
     if v:
       parts.append(f"{k}={v}")
-  joined = " | ".join(parts)
-  return joined[:MAX_CONTEXT_CONTENT_CHARS]
+  return " | ".join(parts)[:MAX_CONTEXT_CONTENT_CHARS]
 
 
 def _normalize_tab_payload(data: dict) -> tuple[dict | None, str]:
@@ -310,6 +334,7 @@ def _normalize_tab_payload(data: dict) -> tuple[dict | None, str]:
   tab_entry = {
       "tabKey": raw_key,
       "tabType": tab_type,
+      "platform": _detect_platform(summary, clean_fields),
       "recordId": record_id,
       "summary": summary,
       "fields": clean_fields,
@@ -347,6 +372,54 @@ def _record_agent_tab(agent_user: str, tab_entry: dict) -> int:
     return entry["seq"]
 
 
+def _get_agent_tabs_snapshot(agent_user: str) -> list[dict]:
+  now = int(time.time())
+  with _tab_lock:
+    entry = _agent_tab_store.get(agent_user)
+    if not entry:
+      return []
+    _prune_tabs_locked(entry, now)
+    return list(entry["tabs"].values())
+
+
+def _ingest_tabs_to_dialogflow(conv_name: str, tabs: list[dict], extra_refs: dict | None = None) -> tuple[int, list[str]]:
+  context_refs: dict[str, dict] = {}
+  if extra_refs:
+    context_refs.update(extra_refs)
+  latest_tab = None
+  for tab_entry in tabs:
+    ref_key = f"servicenow_tab_{tab_entry['tabKey']}"[:64]
+    context_refs[ref_key] = {
+        "contextContents": [{
+            "content": tab_entry["formattedContent"],
+            "contentFormat": "PLAIN_TEXT",
+        }],
+        "updateMode": "OVERWRITE",
+        "languageCode": "en-US",
+    }
+    latest_tab = tab_entry
+
+  if latest_tab:
+    context_refs["servicenow_active_tab"] = {
+        "contextContents": [{
+            "content": f"Currently focused tab: {latest_tab['formattedContent']}"[:MAX_CONTEXT_CONTENT_CHARS],
+            "contentFormat": "PLAIN_TEXT",
+        }],
+        "updateMode": "OVERWRITE",
+        "languageCode": "en-US",
+    }
+
+  if not context_refs:
+    return 200, []
+
+  status, _, _ = _call_dialogflow(
+      "POST",
+      f"v2beta1/{conv_name}:ingestContextReferences",
+      json.dumps({"contextReferences": context_refs}).encode("utf-8"),
+  )
+  return status, sorted(context_refs.keys())
+
+
 def _set_active_call(agent_user: str, call_record: dict) -> None:
   with _tab_lock:
     if agent_user not in _active_call_store and len(_active_call_store) >= MAX_TRACKED_AGENTS:
@@ -355,7 +428,7 @@ def _set_active_call(agent_user: str, call_record: dict) -> None:
     _active_call_store.move_to_end(agent_user)
 
 
-def _get_active_call(agent_user: str) -> dict | None:
+def _get_active_call(agent_user: str, since_turn: int = 0) -> dict | None:
   now = int(time.time())
   with _tab_lock:
     rec = _active_call_store.get(agent_user)
@@ -364,6 +437,7 @@ def _get_active_call(agent_user: str) -> dict | None:
     if now - int(rec.get("updatedAt", rec.get("startedAt", 0))) > TAB_CONTEXT_TTL_SECONDS:
       _active_call_store.pop(agent_user, None)
       return None
+    turns = [t for t in rec["turns"] if t["seq"] > since_turn]
     return {
         "conversationName": rec["conversationName"],
         "profileKey": rec["profileKey"],
@@ -371,26 +445,54 @@ def _get_active_call(agent_user: str) -> dict | None:
         "endUserParticipant": rec["endUserParticipant"],
         "humanAgentParticipant": rec["humanAgentParticipant"],
         "startedAt": rec["startedAt"],
-        "turns": list(rec["turns"]),
+        "endedAt": rec.get("endedAt"),
+        "source": rec.get("source", "standalone"),
+        "callRefId": rec.get("callRefId", ""),
+        "callStatus": rec.get("callStatus", "IN_PROGRESS"),
+        "cxoneMeta": rec.get("cxoneMeta") or {},
+        "summaryText": rec.get("summaryText", ""),
+        "turnSeq": rec.get("turnSeq", 0),
+        "turns": turns,
     }
 
 
-def _append_active_call_turn(participant: str, text: str, response_obj: dict) -> None:
+def _append_active_call_turn(
+    participant: str,
+    text: str,
+    response_obj: dict,
+    role_override: str = "",
+    conv_name_hint: str = "",
+) -> int:
   now = int(time.time())
   with _tab_lock:
     for rec in _active_call_store.values():
-      if participant in (rec.get("endUserParticipant"), rec.get("humanAgentParticipant")):
-        role = "END_USER" if participant == rec.get("endUserParticipant") else "HUMAN_AGENT"
+      matched_participant = participant and participant in (
+          rec.get("endUserParticipant"),
+          rec.get("humanAgentParticipant"),
+      )
+      matched_conv = conv_name_hint and rec.get("conversationName") == conv_name_hint
+      if matched_participant or matched_conv:
+        if role_override in ("END_USER", "HUMAN_AGENT"):
+          role = role_override
+        else:
+          role = "END_USER" if participant == rec.get("endUserParticipant") else "HUMAN_AGENT"
+        resolved_participant = participant or (
+            rec["endUserParticipant"] if role == "END_USER" else rec["humanAgentParticipant"]
+        )
+        rec["turnSeq"] = int(rec.get("turnSeq", 0)) + 1
+        seq = rec["turnSeq"]
         rec["turns"].append({
+            "seq": seq,
             "role": role,
-            "participant": participant,
+            "participant": resolved_participant,
             "text": text,
             "response": response_obj,
         })
         if len(rec["turns"]) > MAX_TURNS_PER_CALL:
           rec["turns"] = rec["turns"][-MAX_TURNS_PER_CALL:]
         rec["updatedAt"] = now
-        return
+        return seq
+  return 0
 
 
 def _clear_active_call_by_name(conv_name: str) -> None:
@@ -403,8 +505,69 @@ def _clear_active_call_by_name(conv_name: str) -> None:
       _active_call_store.pop(user, None)
 
 
+def _mark_active_call_ended(agent_user: str, conv_name: str, summary_text: str = "") -> None:
+  now = int(time.time())
+  with _tab_lock:
+    rec = _active_call_store.get(agent_user)
+    if rec and rec.get("conversationName") == conv_name:
+      rec["callStatus"] = "ENDED"
+      rec["endedAt"] = now
+      rec["updatedAt"] = now
+      if summary_text:
+        rec["summaryText"] = summary_text
+
+
+def _create_dialogflow_conversation(profile_key: str) -> tuple[dict | None, int, str]:
+  profile_cfg = ALLOWED_PROFILES.get(profile_key)
+  if not profile_cfg:
+    return None, 400, "Invalid profileKey"
+  profile_name = profile_cfg["name"]
+
+  status, raw, _ = _call_dialogflow(
+      "POST",
+      f"v2beta1/projects/{GCP_PROJECT_ID}/locations/{GCP_LOCATION}/conversations",
+      json.dumps({"conversationProfile": profile_name}).encode("utf-8"),
+  )
+  if status >= 400:
+    return None, 502, "Failed to create conversation"
+  conv = json.loads(raw.decode("utf-8"))
+  conv_name = conv.get("name", "")
+  if not CONVERSATION_NAME_RE.fullmatch(conv_name):
+    return None, 502, "Unexpected conversation resource"
+
+  eu_status, eu_raw, _ = _call_dialogflow(
+      "POST",
+      f"v2beta1/{conv_name}/participants",
+      json.dumps({"role": "END_USER"}).encode("utf-8"),
+  )
+  ha_status, ha_raw, _ = _call_dialogflow(
+      "POST",
+      f"v2beta1/{conv_name}/participants",
+      json.dumps({"role": "HUMAN_AGENT"}).encode("utf-8"),
+  )
+  if eu_status >= 400 or ha_status >= 400:
+    return None, 502, "Failed to create participants"
+
+  end_user = json.loads(eu_raw.decode("utf-8"))
+  human_agent = json.loads(ha_raw.decode("utf-8"))
+  return {
+      "conversationName": conv_name,
+      "profileKey": profile_key,
+      "conversationProfileName": profile_name,
+      "endUserParticipant": end_user.get("name", ""),
+      "humanAgentParticipant": human_agent.get("name", ""),
+  }, 200, ""
+
+
 @app.after_request
 def _apply_security_headers(resp: Response) -> Response:
+  is_cxone = request.path == "/cxone"
+  frame_ancestors = "'self'" if is_cxone else f"'self' {ALLOWED_FRAME_ANCESTOR}"
+  permissions = (
+      "camera=(), microphone=(self), geolocation=()"
+      if is_cxone
+      else "camera=(), microphone=(), geolocation=()"
+  )
   # TODO(security): 'unsafe-inline' is required in style-src only because
   # Google's <agent-assist-companion-agent> web component injects shadow-DOM
   # styles at runtime. script-src strictly forbids 'unsafe-inline'/'unsafe-eval'.
@@ -416,11 +579,11 @@ def _apply_security_headers(resp: Response) -> Response:
       "img-src 'self' https://www.gstatic.com data:; "
       "connect-src 'self'; "
       "object-src 'none'; "
-      f"frame-ancestors 'self' {ALLOWED_FRAME_ANCESTOR};"
+      f"frame-ancestors {frame_ancestors};"
   )
   resp.headers["X-Content-Type-Options"] = "nosniff"
   resp.headers["Referrer-Policy"] = "no-referrer"
-  resp.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+  resp.headers["Permissions-Policy"] = permissions
   if request.path.startswith("/api/") or request.path.startswith("/uim-proxy/"):
     resp.headers["Cache-Control"] = "no-store"
   return resp
@@ -440,6 +603,16 @@ def index():
       allowed_frame_ancestor=ALLOWED_FRAME_ANCESTOR,
       default_profile_key=DEFAULT_PROFILE_KEY,
       profiles=ALLOWED_PROFILES,
+  )
+
+
+@app.route("/cxone", methods=["GET"])
+def cxone_softphone():
+  return render_template(
+      "cxone.html",
+      default_profile_key=DEFAULT_PROFILE_KEY,
+      profiles=ALLOWED_PROFILES,
+      servicenow_origin=ALLOWED_FRAME_ANCESTOR,
   )
 
 
@@ -464,7 +637,6 @@ def register_session():
 
 @app.route("/api/conversations/active", methods=["GET"])
 def get_active_conversation():
-  """Returns the active conversation & turn history for page-refresh recovery."""
   if _is_rate_limited():
     return jsonify({"error": "Rate limit exceeded"}), 429
   if not _verify_session_token(_extract_session_token()):
@@ -473,8 +645,12 @@ def get_active_conversation():
   agent_user = _sanitize_text(request.args.get("agentUser", "admin"), 64) or "admin"
   if not AGENT_USER_RE.fullmatch(agent_user):
     return jsonify({"error": "Invalid agentUser"}), 400
+  try:
+    since_turn = max(0, int(request.args.get("sinceTurn", "0")))
+  except ValueError:
+    since_turn = 0
 
-  active = _get_active_call(agent_user)
+  active = _get_active_call(agent_user, since_turn=since_turn)
   if not active:
     return jsonify({"active": False})
   return jsonify({"active": True, **active})
@@ -492,64 +668,267 @@ def start_conversation():
   agent_user = _sanitize_text(data.get("agentUser", "admin"), 64) or "admin"
   if not AGENT_USER_RE.fullmatch(agent_user):
     return jsonify({"error": "Invalid agentUser"}), 400
-  profile_cfg = ALLOWED_PROFILES.get(profile_key)
-  if not profile_cfg:
-    return jsonify({"error": "Invalid profileKey"}), 400
-  profile_name = profile_cfg["name"]
 
-  conv_payload = json.dumps({"conversationProfile": profile_name}).encode("utf-8")
-  status, raw, _ = _call_dialogflow(
-      "POST",
-      f"v2beta1/projects/{GCP_PROJECT_ID}/locations/{GCP_LOCATION}/conversations",
-      conv_payload,
-  )
-  if status >= 400:
-    return jsonify({"error": "Failed to create conversation"}), 502
-  conv = json.loads(raw.decode("utf-8"))
-  conv_name = conv.get("name", "")
-  if not CONVERSATION_NAME_RE.fullmatch(conv_name):
-    return jsonify({"error": "Unexpected conversation resource"}), 502
+  created, status, err = _create_dialogflow_conversation(profile_key)
+  if err or not created:
+    return jsonify({"error": err}), status
 
-  eu_status, eu_raw, _ = _call_dialogflow(
-      "POST",
-      f"v2beta1/{conv_name}/participants",
-      json.dumps({"role": "END_USER"}).encode("utf-8"),
-  )
-  ha_status, ha_raw, _ = _call_dialogflow(
-      "POST",
-      f"v2beta1/{conv_name}/participants",
-      json.dumps({"role": "HUMAN_AGENT"}).encode("utf-8"),
-  )
-  if eu_status >= 400 or ha_status >= 400:
-    return jsonify({"error": "Failed to create participants"}), 502
-
-  end_user = json.loads(eu_raw.decode("utf-8"))
-  human_agent = json.loads(ha_raw.decode("utf-8"))
   now = int(time.time())
   call_record = {
-      "conversationName": conv_name,
-      "profileKey": profile_key,
-      "conversationProfileName": profile_name,
-      "endUserParticipant": end_user.get("name", ""),
-      "humanAgentParticipant": human_agent.get("name", ""),
+      **created,
       "startedAt": now,
       "updatedAt": now,
+      "endedAt": None,
+      "source": "standalone",
+      "callRefId": "",
+      "callStatus": "IN_PROGRESS",
+      "cxoneMeta": {},
+      "summaryText": "",
+      "turnSeq": 0,
       "turns": [],
   }
   _set_active_call(agent_user, call_record)
-  return jsonify({
-      "conversationName": conv_name,
-      "profileKey": profile_key,
-      "conversationProfileName": profile_name,
-      "endUserParticipant": call_record["endUserParticipant"],
-      "humanAgentParticipant": call_record["humanAgentParticipant"],
+  return jsonify({**created, "startedAt": now})
+
+
+@app.route("/api/cxone/calls/answer", methods=["POST"])
+def cxone_answer_call():
+  if _is_rate_limited():
+    return jsonify({"error": "Rate limit exceeded"}), 429
+  if not _verify_session_token(_extract_session_token()):
+    return jsonify({"error": "Unauthorized"}), 401
+
+  data = request.get_json(silent=True) or {}
+  agent_user = _sanitize_text(data.get("agentUser", "admin"), 64) or "admin"
+  if not AGENT_USER_RE.fullmatch(agent_user):
+    return jsonify({"error": "Invalid agentUser"}), 400
+
+  profile_key = str(data.get("profileKey", DEFAULT_PROFILE_KEY)).strip()
+  raw_ref = _sanitize_text(data.get("callRefId", ""), 48)
+  call_ref_id = raw_ref if (raw_ref and CALL_REF_RE.fullmatch(raw_ref)) else f"CX-{secrets.randbelow(900000) + 100000}"
+
+  pindrop = _sanitize_text(data.get("pindropRisk", "Low"), 16)
+  if pindrop not in ALLOWED_PINDROP_RISKS:
+    pindrop = "Low"
+
+  cxone_meta = {
+      "callRefId": call_ref_id,
+      "omniQueue": _sanitize_text(data.get("omniQueue", "Employer-MultiPlatform-Tier1"), 80) or "Employer-MultiPlatform-Tier1",
+      "employerGroup": _sanitize_text(data.get("employerGroup", "Apex Health Corp (WEX / FTPS / CYC)"), 120),
+      "ivrAuthStatus": _sanitize_text(data.get("ivrAuthStatus", "Partial (ZIP Verified in IVR)"), 80),
+      "highAuthStatus": _sanitize_text(data.get("highAuthStatus", "Required before account disclosure"), 100),
+      "pindropRisk": pindrop,
+      "ivrSummary": _sanitize_text(data.get("ivrSummary", ""), 600),
+      "callerPhone": _sanitize_text(data.get("callerPhone", "+1 (555) 014-8821"), 32),
+  }
+
+  call_source = str(data.get("source", "cxone")).strip()
+  if call_source not in ("cxone", "queue_pickup"):
+    call_source = "cxone"
+  if bool(data.get("clearTabs", False)):
+    with _tab_lock:
+      entry = _agent_tab_store.get(agent_user)
+      if entry:
+        entry["tabs"].clear()
+        entry["seq"] += 1
+
+  prev = _get_active_call(agent_user)
+  if prev and prev.get("callStatus") == "IN_PROGRESS":
+    _call_dialogflow("POST", f"v2beta1/{prev['conversationName']}:complete", b"{}")
+
+  created, status, err = _create_dialogflow_conversation(profile_key)
+  if err or not created:
+    return jsonify({"error": err}), status
+
+  precall_lines = [
+      f"Incoming Call Pre-Call Context | Call Reference Number={call_ref_id}",
+      f"OMNI Queue={cxone_meta['omniQueue']}",
+      f"Employer Group={cxone_meta['employerGroup']}",
+      f"IVR Auth Status={cxone_meta['ivrAuthStatus']}",
+      f"High Auth Status={cxone_meta['highAuthStatus']}",
+      f"Pindrop Fraud Risk={cxone_meta['pindropRisk']}",
+  ]
+  if cxone_meta["ivrSummary"]:
+    precall_lines.append(f"IVR Conversation Summary={cxone_meta['ivrSummary']}")
+
+  extra_refs = {
+      "cxone_precall_context": {
+          "contextContents": [{
+              "content": " | ".join(precall_lines)[:MAX_CONTEXT_CONTENT_CHARS],
+              "contentFormat": "PLAIN_TEXT",
+          }],
+          "updateMode": "OVERWRITE",
+          "languageCode": "en-US",
+      }
+  }
+  open_tabs = _get_agent_tabs_snapshot(agent_user)
+  ing_status, ingested_keys = _ingest_tabs_to_dialogflow(
+      created["conversationName"], open_tabs, extra_refs=extra_refs
+  )
+  if ing_status >= 400:
+    logger.warning("Pre-call context ingest returned HTTP %s", ing_status)
+
+  now = int(time.time())
+  call_record = {
+      **created,
       "startedAt": now,
+      "updatedAt": now,
+      "endedAt": None,
+      "source": call_source,
+      "callRefId": call_ref_id,
+      "callStatus": "IN_PROGRESS",
+      "cxoneMeta": cxone_meta,
+      "summaryText": "",
+      "turnSeq": 0,
+      "turns": [],
+  }
+  _set_active_call(agent_user, call_record)
+  logger.info("Answered call source=%s callRefId=%s ingestedKeys=%d", call_source, call_ref_id, len(ingested_keys))
+  return jsonify({
+      **created,
+      "source": call_source,
+      "callRefId": call_ref_id,
+      "callStatus": "IN_PROGRESS",
+      "cxoneMeta": cxone_meta,
+      "startedAt": now,
+      "ingestedKeys": ingested_keys,
   })
+
+
+@app.route("/api/cxone/calls/utterance", methods=["POST"])
+def cxone_utterance():
+  if _is_rate_limited():
+    return jsonify({"error": "Rate limit exceeded"}), 429
+  if not _verify_session_token(_extract_session_token()):
+    return jsonify({"error": "Unauthorized"}), 401
+
+  data = request.get_json(silent=True) or {}
+  agent_user = _sanitize_text(data.get("agentUser", "admin"), 64) or "admin"
+  if not AGENT_USER_RE.fullmatch(agent_user):
+    return jsonify({"error": "Invalid agentUser"}), 400
+  role = str(data.get("role", "END_USER")).strip()
+  if role not in ("END_USER", "HUMAN_AGENT"):
+    return jsonify({"error": "Role must be END_USER or HUMAN_AGENT"}), 400
+  text = _sanitize_text(data.get("text", ""), 2000)
+  if not text:
+    return jsonify({"error": "Utterance text is required"}), 400
+
+  active = _get_active_call(agent_user)
+  if not active or active.get("callStatus") != "IN_PROGRESS":
+    return jsonify({"error": "No active call in progress"}), 409
+
+  participant = (
+      active["endUserParticipant"]
+      if role == "END_USER"
+      else active["humanAgentParticipant"]
+  )
+  payload = json.dumps({
+      "textInput": {
+          "text": text,
+          "languageCode": "en-US",
+      }
+  }).encode("utf-8")
+  status, raw, _ = _call_dialogflow("POST", f"v2beta1/{participant}:analyzeContent", payload)
+  if status >= 400:
+    return jsonify({"error": "Failed to analyze utterance"}), status if 400 <= status < 500 else 502
+
+  parsed = json.loads(raw.decode("utf-8"))
+  seq = _append_active_call_turn(participant, text, parsed, role_override=role)
+  return jsonify({
+      "turnSeq": seq,
+      "role": role,
+      "callRefId": active.get("callRefId", ""),
+      "response": parsed,
+  })
+
+
+@app.route("/api/cxone/calls/end", methods=["POST"])
+def cxone_end_call():
+  if _is_rate_limited():
+    return jsonify({"error": "Rate limit exceeded"}), 429
+  if not _verify_session_token(_extract_session_token()):
+    return jsonify({"error": "Unauthorized"}), 401
+
+  data = request.get_json(silent=True) or {}
+  agent_user = _sanitize_text(data.get("agentUser", "admin"), 64) or "admin"
+  if not AGENT_USER_RE.fullmatch(agent_user):
+    return jsonify({"error": "Invalid agentUser"}), 400
+
+  active = _get_active_call(agent_user)
+  if not active:
+    return jsonify({"ended": True, "summaryText": ""})
+
+  conv_name = active["conversationName"]
+  summary_text = ""
+  s_status, s_raw, _ = _call_dialogflow(
+      "POST",
+      f"v2beta1/{conv_name}/suggestions:suggestConversationSummary",
+      b"{}",
+  )
+  if s_status == 200:
+    try:
+      s_obj = json.loads(s_raw.decode("utf-8"))
+      summary_text = (s_obj.get("summary") or {}).get("text", "")
+    except Exception:
+      summary_text = ""
+
+  _call_dialogflow("POST", f"v2beta1/{conv_name}:complete", b"{}")
+  _mark_active_call_ended(agent_user, conv_name, summary_text=summary_text)
+  return jsonify({
+      "ended": True,
+      "callRefId": active.get("callRefId", ""),
+      "summaryText": summary_text,
+  })
+
+
+@app.route("/api/pubsub/dialogflow-events", methods=["POST"])
+def pubsub_dialogflow_events():
+  if _is_rate_limited():
+    return jsonify({"error": "Rate limit exceeded"}), 429
+  ok, err_status, err_msg = _verify_pubsub_token()
+  if not ok:
+    return jsonify({"error": err_msg}), err_status
+
+  envelope = request.get_json(silent=True) or {}
+  msg = envelope.get("message")
+  if not isinstance(msg, dict) or not msg.get("data"):
+    return jsonify({"error": "Invalid Pub/Sub envelope"}), 400
+
+  try:
+    decoded = json.loads(base64.b64decode(msg["data"]).decode("utf-8"))
+  except Exception:
+    return jsonify({"error": "Malformed Pub/Sub message data"}), 400
+
+  conv_name = _sanitize_text(decoded.get("conversation", ""), 256)
+  if not CONVERSATION_NAME_RE.fullmatch(conv_name):
+    return jsonify({"ignored": True, "reason": "unknown_conversation"}), 200
+
+  new_msg = decoded.get("newMessagePayload") or {}
+  suggestion = decoded.get("newSuggestionPayload")
+  text = _sanitize_text(new_msg.get("content", ""), 2000)
+  role = new_msg.get("participantRole", "END_USER")
+  participant = _sanitize_text(new_msg.get("participant", ""), 256)
+
+  response_obj = {}
+  if new_msg:
+    response_obj["message"] = new_msg
+  if suggestion:
+    response_obj["humanAgentSuggestionResults"] = [suggestion]
+
+  seq = 0
+  if text or suggestion:
+    seq = _append_active_call_turn(
+        participant,
+        text or "[Live voice suggestion]",
+        response_obj,
+        role_override=role if role in ("END_USER", "HUMAN_AGENT") else "",
+        conv_name_hint=conv_name,
+    )
+  return jsonify({"received": True, "turnSeq": seq})
 
 
 @app.route("/api/conversations/context", methods=["POST"])
 def ingest_conversation_context():
-  """Ingests one or more ServiceNow tabs into Dialogflow contextReferences."""
   if _is_rate_limited():
     return jsonify({"error": "Rate limit exceeded"}), 429
   if not _verify_session_token(_extract_session_token()):
@@ -564,53 +943,25 @@ def ingest_conversation_context():
   if not isinstance(raw_tabs, list) or not raw_tabs or len(raw_tabs) > MAX_TABS_PER_AGENT:
     return jsonify({"error": "Provide 1 to 12 tab entries"}), 400
 
-  context_refs: dict[str, dict] = {}
-  latest_tab = None
+  normalized_tabs = []
   for raw_tab in raw_tabs:
     if not isinstance(raw_tab, dict):
       return jsonify({"error": "Invalid tab object"}), 400
     tab_entry, err = _normalize_tab_payload(raw_tab)
     if err or not tab_entry:
       return jsonify({"error": err or "Invalid tab payload"}), 400
-    ref_key = f"servicenow_tab_{tab_entry['tabKey']}"[:64]
-    context_refs[ref_key] = {
-        "contextContents": [{
-            "content": tab_entry["formattedContent"],
-            "contentFormat": "PLAIN_TEXT",
-        }],
-        "updateMode": "OVERWRITE",
-        "languageCode": "en-US",
-    }
-    latest_tab = tab_entry
+    normalized_tabs.append(tab_entry)
 
-  if latest_tab:
-    context_refs["servicenow_active_tab"] = {
-        "contextContents": [{
-            "content": f"Currently focused tab: {latest_tab['formattedContent']}"[:MAX_CONTEXT_CONTENT_CHARS],
-            "contentFormat": "PLAIN_TEXT",
-        }],
-        "updateMode": "OVERWRITE",
-        "languageCode": "en-US",
-    }
-
-  status, _, _ = _call_dialogflow(
-      "POST",
-      f"v2beta1/{conv_name}:ingestContextReferences",
-      json.dumps({"contextReferences": context_refs}).encode("utf-8"),
-  )
+  status, keys = _ingest_tabs_to_dialogflow(conv_name, normalized_tabs)
   if status >= 400:
     return jsonify({"error": "Failed to ingest ServiceNow tab context"}), status if 400 <= status < 500 else 502
 
-  logger.info("Ingested %d ServiceNow context keys into conversation", len(context_refs))
-  return jsonify({
-      "ingestedKeys": sorted(context_refs.keys()),
-      "count": len(context_refs),
-  })
+  logger.info("Ingested %d ServiceNow context keys into conversation", len(keys))
+  return jsonify({"ingestedKeys": keys, "count": len(keys)})
 
 
 @app.route("/api/servicenow/tab-context", methods=["POST"])
 def receive_servicenow_tab_context():
-  """Authenticated server-to-server webhook for ServiceNow Script Include pushes."""
   if _is_rate_limited():
     return jsonify({"error": "Rate limit exceeded"}), 429
   ok, err_status, err_msg = _verify_sn_bridge_token()
@@ -627,13 +978,29 @@ def receive_servicenow_tab_context():
     return jsonify({"error": err or "Invalid tab payload"}), 400
 
   seq = _record_agent_tab(agent_user, tab_entry)
-  logger.info("Received ServiceNow tab push tabKey=%s seq=%d", tab_entry["tabKey"], seq)
-  return jsonify({"accepted": True, "seq": seq, "tabKey": tab_entry["tabKey"]})
+
+  ingested_direct = False
+  active = _get_active_call(agent_user)
+  if active and active.get("callStatus") == "IN_PROGRESS":
+    st, _ = _ingest_tabs_to_dialogflow(active["conversationName"], [tab_entry])
+    ingested_direct = st < 400
+
+  logger.info(
+      "Received ServiceNow tab push tabKey=%s seq=%d ingestedDirect=%s",
+      tab_entry["tabKey"],
+      seq,
+      ingested_direct,
+  )
+  return jsonify({
+      "accepted": True,
+      "seq": seq,
+      "tabKey": tab_entry["tabKey"],
+      "ingestedDirect": ingested_direct,
+  })
 
 
 @app.route("/api/servicenow/tab-context", methods=["GET"])
 def poll_servicenow_tab_context():
-  """Returns accumulated ServiceNow tabs pushed for the active agent user."""
   if _is_rate_limited():
     return jsonify({"error": "Rate limit exceeded"}), 429
   if not _verify_session_token(_extract_session_token()):
@@ -663,7 +1030,6 @@ def poll_servicenow_tab_context():
 
 @app.route("/api/servicenow/tab-context", methods=["DELETE"])
 def clear_servicenow_tab_context():
-  """Clears stored ServiceNow tabs for the active agent user."""
   if _is_rate_limited():
     return jsonify({"error": "Rate limit exceeded"}), 429
   if not _verify_session_token(_extract_session_token()):
@@ -708,11 +1074,15 @@ def send_message():
   status, raw, _ = _call_dialogflow("POST", f"v2beta1/{participant}:analyzeContent", payload)
   if status >= 400:
     return jsonify({"error": "Failed to analyze message"}), status if 400 <= status < 500 else 502
+  turn_seq = 0
   try:
-    _append_active_call_turn(participant, text, json.loads(raw.decode("utf-8")))
+    turn_seq = _append_active_call_turn(participant, text, json.loads(raw.decode("utf-8")))
   except Exception:
     logger.warning("Could not cache turn for refresh replay")
-  return Response(raw, status=200, mimetype="application/json")
+  resp = Response(raw, status=200, mimetype="application/json")
+  if turn_seq:
+    resp.headers["X-Turn-Seq"] = str(turn_seq)
+  return resp
 
 
 @app.route("/api/conversations/summarize", methods=["POST"])

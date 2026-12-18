@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NICE CXone Softphone — Companion Agent Bridge</title>
+  <link rel="stylesheet" href="/static/cxone.css" />
+  <script defer src="/static/cxone.js"></script>
+</head>
+<body data-default-profile-key="{{ default_profile_key }}">
+  <div class="cx-shell">
+    <header class="cx-header">
+      <div class="cx-brand">
+        <span class="cx-dot" id="call-dot" aria-hidden="true"></span>
+        <div>
+          <div class="cx-title">NICE CXone Softphone (Separate Window)</div>
+          <div class="cx-subtitle" id="call-subtitle">Idle — Ready for incoming call</div>
+        </div>
+      </div>
+      <div class="cx-header-right">
+        <span class="cx-pill" id="call-ref-pill">No Call</span>
+        <span class="cx-timer" id="call-timer">00:00</span>
+      </div>
+    </header>
+
+    <div class="cx-status" id="cx-status">Connecting to Companion Agent bridge...</div>
+
+    <main class="cx-grid">
+      <section class="cx-card">
+        <div class="cx-card-title">1. Call Controls &amp; Pre-Call IVR Metadata</div>
+        <div class="cx-form-grid">
+          <label class="cx-field">
+            <span>Companion Profile</span>
+            <select id="profile-select">
+              {% for key, cfg in profiles.items() %}
+              <option value="{{ key }}">{{ cfg.label }}</option>
+              {% endfor %}
+            </select>
+          </label>
+          <label class="cx-field">
+            <span>OMNI Queue Name</span>
+            <input id="omni-queue" type="text" maxlength="80" value="Employer-MultiPlatform-Tier1" />
+          </label>
+          <label class="cx-field">
+            <span>Employer Group</span>
+            <input id="employer-group" type="text" maxlength="120" value="Apex Health Corp (WEX / FTPS / CYC)" />
+          </label>
+          <label class="cx-field">
+            <span>Pindrop Fraud Risk</span>
+            <select id="pindrop-risk">
+              <option value="Low" selected>Low</option>
+              <option value="Medium">Medium</option>
+              <option value="High">High</option>
+            </select>
+          </label>
+          <label class="cx-field">
+            <span>IVR Auth Status</span>
+            <input id="ivr-auth" type="text" maxlength="80" value="Partial (ZIP Verified in IVR)" />
+          </label>
+          <label class="cx-field">
+            <span>High Auth Status</span>
+            <input id="high-auth" type="text" maxlength="100" value="Required before account disclosure" />
+          </label>
+          <label class="cx-field cx-full">
+            <span>IVR Conversation Summary</span>
+            <textarea id="ivr-summary" rows="2" maxlength="600">Caller selected HSA Card, FSA Claim Denial, and Commuter Account menu in IVR.</textarea>
+          </label>
+        </div>
+
+        <div class="cx-actions">
+          <button type="button" id="answer-btn" class="cx-btn cx-btn-answer">Answer Incoming Call</button>
+          <button type="button" id="end-btn" class="cx-btn cx-btn-end" disabled>End Call</button>
+          <a class="cx-link" href="{{ servicenow_origin }}/now/sow/home" target="_blank" rel="noopener noreferrer">Open ServiceNow Workspace</a>
+        </div>
+      </section>
+
+      <section class="cx-card cx-voice-card">
+        <div class="cx-card-title">2. Live Voice Audio Stream (Correlated to ServiceNow OpenFrame)</div>
+
+        <div class="cx-voice-controls">
+          <label class="cx-inline-field">
+            <span>Speaking as:</span>
+            <select id="speaker-role">
+              <option value="END_USER">Customer (Caller Audio)</option>
+              <option value="HUMAN_AGENT">Advocate (Agent Audio)</option>
+            </select>
+          </label>
+          <button type="button" id="mic-btn" class="cx-btn cx-btn-mic" disabled>Start Microphone</button>
+        </div>
+
+        <div class="cx-interim" id="interim-box">Answer a call, then click Start Microphone (or type a spoken line below) to stream live into Companion Agent.</div>
+
+        <form class="cx-utterance-form" id="utterance-form">
+          <input
+            type="text"
+            id="utterance-input"
+            placeholder="Or type spoken voice turn and press Enter..."
+            maxlength="2000"
+            autocomplete="off"
+            disabled
+          />
+          <button type="submit" id="send-utterance-btn" class="cx-btn cx-btn-primary" disabled>Stream Turn</button>
+        </form>
+
+        <div class="cx-transcript" id="cx-transcript" aria-live="polite"></div>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

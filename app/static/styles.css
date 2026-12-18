@@ -117,6 +117,33 @@ button {
   background: #e8eaed;
 }
 
+.btn-answer {
+  background: #188038;
+  color: #ffffff;
+}
+
+.btn-answer:hover:not(:disabled) {
+  background: #137333;
+}
+
+.btn-answer:disabled {
+  background: #9aa0a6;
+  cursor: not-allowed;
+}
+
+.btn-danger {
+  background: #d93025;
+  color: #ffffff;
+}
+
+.btn-danger:hover:not(:disabled) {
+  background: #b3261e;
+}
+
+.btn-danger.collapsed {
+  display: none;
+}
+
 .link-btn {
   background: transparent;
   color: #1a73e8;
@@ -140,6 +167,43 @@ button {
 .status-banner.error {
   background: #fce8e6;
   color: #a50e0e;
+}
+
+.call-banner {
+  padding: 6px 9px;
+  background: #e6f4ea;
+  border-bottom: 1px solid #ceead6;
+  color: #137333;
+  font-size: 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.call-banner.collapsed {
+  display: none;
+}
+
+.call-banner.high-risk {
+  background: #fce8e6;
+  border-bottom-color: #f6aea9;
+  color: #a50e0e;
+}
+
+.call-banner.ended {
+  background: #fef7e0;
+  border-bottom-color: #fde293;
+  color: #b06000;
+}
+
+.call-banner-main {
+  font-weight: 700;
+}
+
+.call-banner-sub {
+  font-size: 11px;
+  opacity: 0.9;
 }
 
 .context-bar {
@@ -205,6 +269,30 @@ button {
   background: #d2e3fc;
   color: #174ea6;
   border-color: #aecbfa;
+}
+
+.tab-pill.plat-wex {
+  background: #e8eaf6;
+  color: #283593;
+  border-color: #9fa8da;
+}
+
+.tab-pill.plat-ftps {
+  background: #e0f2f1;
+  color: #00695c;
+  border-color: #80cbc4;
+}
+
+.tab-pill.plat-cyc {
+  background: #f3e5f5;
+  color: #6a1b9a;
+  border-color: #ce93d8;
+}
+
+.tab-pill.plat-ds {
+  background: #fef7e0;
+  color: #b06000;
+  border-color: #fdd663;
 }
 
 .chat-panel {

@@ -2,9 +2,10 @@
 
 Embeds Google's official `<agent-assist-companion-agent>` UI Module inside **ServiceNow OpenFrame** (Service Operations Workspace / Configurable Workspace) so the Companion Agent:
 
-1. **Persists without reloading** as advocates switch across ServiceNow Workspace tabs.
-2. **Automatically carries live ServiceNow tab context** (e.g., `Incident`, `Interaction`, or custom account/card tabs) into Dialogflow via `Conversations.IngestContextReferences`, accumulating context across multiple tabs.
-3. **Keeps all GCP credentials strictly server-side** behind a hardened Cloud Run Backend-for-Frontend (BFF) and `/uim-proxy`.
+1. **Persists without reloading** as advocates switch across ServiceNow Workspace tabs (and survives browser reloads via server-side active conversation replay).
+2. **Supports Call-Answer-from-Queue start flow** (`Answer Call` / `End` in OpenFrame, or separate-window `/cxone` softphone + Cloud Pub/Sub push webhook) so pre-call IVR/auth context loads on pickup before the first tab is opened.
+3. **Automatically carries live ServiceNow tab context** (e.g., `Incident`, `Interaction`, or custom account/card tabs across **WEX**, **Core (FTPS)**, and **CYC** platforms with color-coded badges) into Dialogflow via `Conversations.IngestContextReferences`, accumulating context across multiple tabs.
+4. **Keeps all GCP credentials strictly server-side** behind a hardened Cloud Run Backend-for-Frontend (BFF) and `/uim-proxy`.
 
 ---
 
@@ -38,7 +39,7 @@ ServiceNow Workspace (Browser)                  ServiceNow Server
 
 ## Repository Layout
 
-- `app/` — Flask + Gunicorn Cloud Run BFF (`app.py`), OpenFrame UI (`templates/index.html`, `static/app.js`, `static/styles.css`), `Dockerfile`, and `requirements.txt`.
+- `app/` — Flask + Gunicorn Cloud Run BFF (`app.py`), OpenFrame UI (`templates/index.html`, `static/app.js`, `static/styles.css`), separate-window telephony softphone (`/cxone` via `templates/cxone.html`, `static/cxone.js`, `static/cxone.css`), Cloud Pub/Sub event webhook (`/api/pubsub/dialogflow-events`), `Dockerfile`, and `requirements.txt`.
 - `servicenow/` — ServiceNow Workspace `onLoad` Client Script (`client_script_incident_onload.js`) and server-side Script Include (`script_include_CompanionTabBridge.js`).
 - `workflows/` — `CompanionAgentWorkflow` JSON definition (`servicenow_multitab_workflow.json`).
 - `scripts/` — Provisioning script (`provision_companion_agent.py`) and end-to-end verification script (`verify_e2e.py`).

@@ -1,45 +1,45 @@
 {
   "displayName": "ServiceNow Multi-Tab Context Guide",
-  "description": "Guides a Member Advocate using live context carried automatically from open ServiceNow workspace tabs (Incidents, Interactions, Accounts/HSA/FSA, DS Account Details, and Card Status) across tab switches.",
-  "rootStepId": "step_tab_intake_and_auth",
+  "description": "Guides a Member Advocate from call answer through multi-platform ServiceNow tabs (WEX, Core FTPS, CYC, DS Account Details, Payment Cards, and Notional Claims) while enforcing call-opening authorization, platform-specific accuracy, and HITL wrap-up.",
+  "rootStepId": "step_call_open_and_auth",
   "steps": [
     {
-      "id": "step_tab_intake_and_auth",
-      "title": "Active ServiceNow Tab Review & High-Level Authorization",
-      "subtitle": "Review synced ServiceNow tab context and complete high-level caller authorization before sharing account details.",
+      "id": "step_call_open_and_auth",
+      "title": "Call-Opening Compliance & High-Level Authorization",
+      "subtitle": "Review pre-call IVR/Pindrop context and complete high-level caller verification before sharing account details.",
       "type": "INFORMATION_COLLECTION",
       "actions": [
         {
-          "title": "Review Synced Tab Context & Verify Caller",
+          "title": "Verify Caller & Check Pre-Call Context",
           "humanAgentAction": {
             "informationCollectionAction": {
               "displayDetails": {
-                "content": "**Synced ServiceNow Tab Context:** Check the ingested ServiceNow tab context for the active **Record/Incident Number**, **Caller/Member Name**, **Priority/Status**, **Account/Balance**, and **Card Status**.\n* Do NOT ask the caller to repeat ticket or record details already visible in the synced ServiceNow tab context.\n* Complete **high-level authorization** first (confirm caller's full name and verification detail) before disclosing sensitive account or claim details.\n* Classify `inquiry_track` as `standard_record` (ServiceNow Incident / Interaction / standard HSA or FSA account), `ds_account` (DS Account Details division requiring separate verification), or `card_status` (debit card fulfillment / delivery status).",
+                "content": "**Call-Opening Compliance:** Check the pre-call context (`cxone_precall_context`) and any synced ServiceNow tabs (`WEX`, `Core FTPS`, `CYC`, `DS Account`).\n* Apply any **Employer Group greeting / preferred terminology** noted in pre-call context.\n* Check **Pindrop Fraud Risk** — if elevated, remind the advocate to apply heightened verification.\n* Complete **high-level verification** (full name and date of birth) before disclosing balances, card statuses, claims, or transactions.\n* Classify `inquiry_track` as `multi_platform_account` (WEX / Core FTPS / CYC balances, transactions, or notional claims), `card_status` (Faro payment card status or card replacement inquiry), or `ds_account` (DS Account Details separate division).",
                 "enableMarkdown": true
               },
               "messageSuggestionConfig": {
-                "content": "Thank you for calling. I see your record pulled up on my screen—before I share any account details, could you please confirm your full name and date of birth so I can complete quick verification?",
+                "content": "Thank you for calling! Before I review your account details, could you please confirm your full name and date of birth so I can complete quick verification?",
                 "verbatim": false
               },
               "variables": [
                 {
                   "name": "caller_name",
-                  "description": "Caller or member full name from the synced ServiceNow tab context or conversation.",
+                  "description": "Caller full name from synced ServiceNow tab context or conversation.",
                   "stringType": {}
                 },
                 {
-                  "name": "active_record_number",
-                  "description": "Active ServiceNow record ID (e.g., INC number, IMS interaction number, or Account ID) from synced tab context.",
+                  "name": "active_platforms",
+                  "description": "Underlying benefit platforms seen across synced ServiceNow tabs (e.g., WEX, Core FTPS, CYC, DS Account).",
                   "stringType": {}
                 },
                 {
                   "name": "inquiry_track",
-                  "description": "Type of inquiry: 'standard_record', 'ds_account', or 'card_status'.",
+                  "description": "Primary inquiry track: 'multi_platform_account', 'card_status', or 'ds_account'.",
                   "enumType": {
                     "values": [
-                      "standard_record",
-                      "ds_account",
-                      "card_status"
+                      "multi_platform_account",
+                      "card_status",
+                      "ds_account"
                     ]
                   }
                 }
@@ -62,9 +62,9 @@
           }
         },
         {
-          "targetStepId": "step_standard_record_guidance",
+          "targetStepId": "step_multi_platform_guidance",
           "condition": {
-            "variableCondition": "inquiry_track = standard_record"
+            "variableCondition": "inquiry_track = multi_platform_account"
           }
         }
       ]
@@ -76,15 +76,15 @@
       "type": "INFORMATION_COLLECTION",
       "actions": [
         {
-          "title": "Confirm DS Division Verification",
+          "title": "Confirm DS Division Secondary Verification",
           "humanAgentAction": {
             "informationCollectionAction": {
               "displayDetails": {
-                "content": "**DS Account Division Policy:** DS Account Details belongs to a separate division and requires **secondary verification** (such as a one-time passcode or DS account identifier) in addition to high-level call authorization.\n* Reference any details synced from the **DS Account** ServiceNow tab without losing details already synced from earlier tabs (e.g., Incident or HSA tabs).",
+                "content": "**DS Account Division Policy:** DS Account Details belongs to a separate division and requires **secondary verification** (such as a 6-digit SMS OTP) before disclosing DS balances or claims.\n* Preserve all previously synced WEX, Core FTPS, and CYC tab context while completing DS verification.",
                 "enableMarkdown": true
               },
               "messageSuggestionConfig": {
-                "content": "Because this involves your DS account, I need to complete one quick additional verification step before I can review those account details—could you confirm the one-time verification code sent to your phone?",
+                "content": "Because this involves your DS account under a separate division, I need to complete one quick additional verification step by sending a 6-digit SMS passcode before sharing those details. May I proceed?",
                 "verbatim": false
               },
               "variables": [
@@ -105,26 +105,26 @@
       ],
       "transitions": [
         {
-          "targetStepId": "step_multi_tab_resolution"
+          "targetStepId": "step_hitl_wrap_up"
         }
       ]
     },
     {
       "id": "step_card_status_update",
-      "title": "Debit Card Status & Delivery Guidance",
-      "subtitle": "Share real-time card status (Requested, In Transit, or Delivered) from synced tab context.",
+      "title": "Payment Card Status & Faro Read-Only Guidance",
+      "subtitle": "Share read-only card status from synced ServiceNow tabs and guide manual actions when write APIs are not yet available.",
       "type": "INFORMATIONAL_MESSAGE",
       "actions": [
         {
-          "title": "Deliver Card Status Update",
+          "title": "Deliver Platform-Grounded Card Guidance",
           "humanAgentAction": {
             "informationalResponseAction": {
               "displayDetails": {
-                "content": "**Card Status Guidance:** Use the card details synced from the ServiceNow tab context (card last 4 digits, fulfillment status such as **Requested**, **In Transit**, or **Delivered**, and estimated delivery date) to give a clear, accurate status update.\n* Also cross-reference any open Incident or Account balance already synced from previous tabs.",
+                "content": "**Payment Card Guidance (Read-Only Faro Context):**\n* Cite the exact **Platform** (`WEX`, `Core FTPS`, or `CYC`), card last 4 digits, card status (`Requested`, `In Transit`, `Delivered`, or `Active`), and any shipping/delivery estimate from synced ServiceNow tabs.\n* Note that if card status shows `Requested` via Faro, remind the advocate to check activation readiness.\n* If the caller asks for a write action (card lock, replacement order, or denied swipe investigation) not yet supported in ServiceNow, advise the advocate that it requires the standard manual card workflow.",
                 "enableMarkdown": true
               },
               "messageSuggestionConfig": {
-                "content": "I checked your replacement card status on your account and can confirm where it currently stands in delivery along with the estimated arrival details.",
+                "content": "I checked your card details on your account and can confirm the current status and next steps for you right now.",
                 "verbatim": false
               }
             }
@@ -133,26 +133,26 @@
       ],
       "transitions": [
         {
-          "targetStepId": "step_multi_tab_resolution"
+          "targetStepId": "step_hitl_wrap_up"
         }
       ]
     },
     {
-      "id": "step_standard_record_guidance",
-      "title": "Cross-Tab Record & Account Guidance",
-      "subtitle": "Respond using accumulated details across all visited ServiceNow tabs.",
+      "id": "step_multi_platform_guidance",
+      "title": "Cross-Platform Guidance (WEX / Core FTPS / CYC)",
+      "subtitle": "Synthesize balances, recent transactions, and notional claim denials across all opened ServiceNow tabs without mixing platforms.",
       "type": "INFORMATIONAL_MESSAGE",
       "actions": [
         {
-          "title": "Share Grounded Multi-Tab Update",
+          "title": "Deliver Platform-Specific Multi-Tab Update",
           "humanAgentAction": {
             "informationalResponseAction": {
               "displayDetails": {
-                "content": "**Cross-Tab Guidance:** Synthesize the details carried over from ALL visited ServiceNow tabs (Incident/Interaction number, Short Description, State/Priority, Caller, Account numbers, Balances, and Claims) to address the caller's question accurately.\n* Highlight exact ticket numbers, balances, or statuses from the synced context so the advocate does not need to switch back across tabs.",
+                "content": "**Multi-Platform Cross-Tab Guidance:**\n* Explicitly label each platform (**WEX**, **Core FTPS**, **CYC**) when summarizing balances, recent transactions, or claims so accounts from different platforms are never confused.\n* For **Notional Claim Denials (e.g., Code 006 / 001)** synced from a Core FTPS or WEX tab, explain the exact denial reason and required itemized documentation (provider, date of service, item/service, and amount).\n* Combine facts carried over from ALL visited ServiceNow tabs without requiring the advocate to flip back.",
                 "enableMarkdown": true
               },
               "messageSuggestionConfig": {
-                "content": "Thanks for verifying your information. Looking at your record and account details, here is the latest status and what we need to do next.",
+                "content": "Thank you for verifying your identity. Looking across your accounts, I can share the latest balances, recent transactions, and claim requirements right away.",
                 "verbatim": false
               }
             }
@@ -161,28 +161,28 @@
       ],
       "transitions": [
         {
-          "targetStepId": "step_multi_tab_resolution"
+          "targetStepId": "step_hitl_wrap_up"
         }
       ]
     },
     {
-      "id": "step_multi_tab_resolution",
-      "title": "Multi-Tab Wrap-Up & ServiceNow Work Notes",
-      "subtitle": "Confirm resolution and log combined multi-tab context back to ServiceNow.",
+      "id": "step_hitl_wrap_up",
+      "title": "HITL Call Summary & ServiceNow Case Wrap-Up",
+      "subtitle": "Review drafted cross-platform summary and save disposition notes to ServiceNow.",
       "type": "MANUAL_ACTION",
       "actions": [
         {
-          "title": "Review & Save ServiceNow Work Notes",
+          "title": "Review & Save ServiceNow Case Notes",
           "humanAgentAction": {
             "manualExternalSystemAction": {
               "displayDetails": {
-                "content": "**Wrap-Up Checklist:**\n* Verify all records touched across ServiceNow tabs (Incident / Interaction / Accounts / DS Account / Card) are accurately documented.\n* Save structured work notes (Record ID, Verification Status, Actions Taken, and Next Steps) to the active ServiceNow ticket.",
+                "content": "**HITL Post-Call Wrap-Up:**\n* Verify all platforms and ServiceNow records touched during the call (**WEX**, **Core FTPS**, **CYC**, **DS Account**) are accurately documented.\n* Confirm Verification Status, Call Reason, Guidance/Denial Codes Provided, and Follow-Up Actions before saving Case Notes in ServiceNow.",
                 "enableMarkdown": true
               },
               "variables": [
                 {
                   "name": "servicenow_notes_saved",
-                  "description": "True once work notes summarizing the multi-tab resolution have been saved in ServiceNow.",
+                  "description": "True once the advocate reviews and saves the HITL call summary and Case notes in ServiceNow.",
                   "booleanType": {}
                 }
               ]

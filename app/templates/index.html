@@ -28,11 +28,17 @@
           {% endfor %}
         </select>
         <button type="button" id="toggle-chat-btn" class="btn-secondary">Hide</button>
-        <button type="button" id="new-call-btn" class="btn-primary">New Call</button>
+        <button type="button" id="answer-queue-btn" class="btn-answer" title="Simulate answering a new call from queue with pre-call IVR context">Answer Call</button>
+        <button type="button" id="end-call-btn" class="btn-danger collapsed" title="End active call for wrap-up">End</button>
       </div>
     </header>
 
     <div class="status-banner" id="status-banner">Initializing Companion Agent...</div>
+
+    <div class="call-banner collapsed" id="call-banner" aria-live="polite">
+      <div class="call-banner-main" id="call-banner-main"></div>
+      <div class="call-banner-sub" id="call-banner-sub"></div>
+    </div>
 
     <section class="context-bar" id="context-bar" aria-label="Synced ServiceNow tab context">
       <div class="context-header">

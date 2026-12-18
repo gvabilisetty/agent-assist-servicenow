@@ -16,8 +16,14 @@
     busy: false,
     msgCounter: 0,
     startedAt: 0,
+    endedAt: 0,
+    callSource: 'standalone',
+    callRefId: '',
+    callStatus: 'IN_PROGRESS',
+    cxoneMeta: {},
     pendingReplayTurns: [],
     replayedConversationName: '',
+    lastTurnSeq: 0,
     lastPollSeq: 0,
     syncedTabs: new Map(),
     activeTabKey: '',
@@ -27,10 +33,14 @@
   const els = {
     statusDot: document.getElementById('status-dot'),
     statusBanner: document.getElementById('status-banner'),
+    callBanner: document.getElementById('call-banner'),
+    callBannerMain: document.getElementById('call-banner-main'),
+    callBannerSub: document.getElementById('call-banner-sub'),
     timer: document.getElementById('session-timer'),
     profileSelect: document.getElementById('profile-select'),
     toggleChatBtn: document.getElementById('toggle-chat-btn'),
-    newCallBtn: document.getElementById('new-call-btn'),
+    answerQueueBtn: document.getElementById('answer-queue-btn'),
+    endCallBtn: document.getElementById('end-call-btn'),
     tabPills: document.getElementById('tab-pills'),
     clearTabsBtn: document.getElementById('clear-tabs-btn'),
     chatPanel: document.getElementById('chat-panel'),
@@ -53,10 +63,49 @@
     }
   }
 
+  function renderCallBanner() {
+    els.callBanner.classList.remove('collapsed', 'high-risk', 'ended');
+    const hasCallMeta = (state.callSource === 'cxone' || state.callSource === 'queue_pickup') && state.callRefId;
+    els.endCallBtn.classList.toggle('collapsed', !hasCallMeta || state.callStatus === 'ENDED');
+    if (!hasCallMeta) {
+      els.callBanner.classList.add('collapsed');
+      return;
+    }
+    const meta = state.cxoneMeta || {};
+    const queue = meta.omniQueue || 'Employer Queue';
+    const risk = meta.pindropRisk || 'Low';
+
+    if (state.callStatus === 'ENDED') {
+      els.callBanner.classList.add('ended');
+      els.callBannerMain.textContent = 'Call Ended \u2022 ' + state.callRefId + ' \u2022 Wrap-Up Ready';
+    } else {
+      if (risk === 'High') {
+        els.callBanner.classList.add('high-risk');
+      }
+      els.callBannerMain.textContent =
+        'Active Call \u2022 ' + state.callRefId + ' \u2022 ' + queue + ' \u2022 Pindrop: ' + risk;
+    }
+
+    const details = [];
+    if (meta.employerGroup) {
+      details.push(meta.employerGroup);
+    }
+    if (meta.ivrAuthStatus) {
+      details.push('IVR: ' + meta.ivrAuthStatus);
+    }
+    els.callBannerSub.textContent = details.join(' | ');
+  }
+
   function updateTimerDisplay() {
-    const elapsed = state.startedAt
-      ? Math.max(0, Math.floor(Date.now() / 1000) - state.startedAt)
-      : 0;
+    if (!state.startedAt) {
+      els.timer.textContent = '00:00';
+      return;
+    }
+    const refTs =
+      state.callStatus === 'ENDED' && state.endedAt
+        ? state.endedAt
+        : Math.floor(Date.now() / 1000);
+    const elapsed = Math.max(0, refTs - state.startedAt);
     const mins = String(Math.floor(elapsed / 60)).padStart(2, '0');
     const secs = String(elapsed % 60).padStart(2, '0');
     els.timer.textContent = mins + ':' + secs;
@@ -79,8 +128,10 @@
 
     state.syncedTabs.forEach(function (tab, key) {
       const pill = document.createElement('span');
-      pill.className = 'tab-pill' + (key === state.activeTabKey ? ' active-tab' : '');
-      const label = tab.recordId ? tab.tabType + ': ' + tab.recordId : tab.tabType;
+      const platClass = tab.platform ? ' plat-' + String(tab.platform).toLowerCase() : '';
+      pill.className = 'tab-pill' + platClass + (key === state.activeTabKey ? ' active-tab' : '');
+      const prefix = tab.platform ? '[' + tab.platform + '] ' : tab.tabType + ': ';
+      const label = tab.recordId ? prefix + tab.recordId : tab.tabType;
       pill.textContent = '\u2713 ' + label;
       pill.title = tab.summary || label;
       els.tabPills.appendChild(pill);
@@ -104,7 +155,7 @@
     els.transcriptStrip.scrollTop = els.transcriptStrip.scrollHeight;
   }
 
-  async function apiRequest(method, path, body) {
+  async function apiRequestWithMeta(method, path, body) {
     const headers = {};
     if (body !== undefined) {
       headers['Content-Type'] = 'application/json';
@@ -123,7 +174,12 @@
     if (!resp.ok) {
       throw new Error(payload.error || 'Request failed (' + resp.status + ')');
     }
-    return payload;
+    return { payload: payload, headers: resp.headers };
+  }
+
+  async function apiRequest(method, path, body) {
+    const res = await apiRequestWithMeta(method, path, body);
+    return res.payload;
   }
 
   function apiJson(path, body) {
@@ -202,8 +258,11 @@
     window.setTimeout(function () {
       turns.forEach(function (t) {
         dispatchTurnEvents(t.role, t.participant, t.text, t.response || {});
+        if (t.seq && t.seq > state.lastTurnSeq) {
+          state.lastTurnSeq = t.seq;
+        }
       });
-      setStatus('Resumed active call after refresh (' + turns.length + ' turns restored)', 'ready');
+      setStatus('Resumed active call (' + turns.length + ' turns synced)', 'ready');
     }, 150);
   }
 
@@ -215,7 +274,7 @@
       conversation: {
         name: state.conversationName,
         conversationProfile: state.profileName,
-        lifecycleState: 'IN_PROGRESS',
+        lifecycleState: state.callStatus === 'ENDED' ? 'COMPLETED' : 'IN_PROGRESS',
       },
       participants: {
         END_USER: { name: state.endUserParticipant, role: 'END_USER' },
@@ -230,7 +289,12 @@
   }
 
   async function ingestTabsIntoConversation(tabsToIngest) {
-    if (!state.conversationName || !tabsToIngest || tabsToIngest.length === 0) {
+    if (
+      !state.conversationName ||
+      state.callStatus === 'ENDED' ||
+      !tabsToIngest ||
+      tabsToIngest.length === 0
+    ) {
       return;
     }
     try {
@@ -256,6 +320,120 @@
     await ingestTabsIntoConversation([tabObj]);
   }
 
+  function attachToServerCall(active, isInitialBoot) {
+    const prevProfile = state.profileName;
+    const isNewConv = state.conversationName !== active.conversationName;
+
+    if (isNewConv && !isInitialBoot && state.conversationName) {
+      mountFreshCompanionElement();
+    }
+
+    state.profileKey = active.profileKey || state.profileKey;
+    state.profileName = active.conversationProfileName || state.profileName;
+    els.profileSelect.value = state.profileKey;
+    state.conversationName = active.conversationName;
+    state.endUserParticipant = active.endUserParticipant;
+    state.humanAgentParticipant = active.humanAgentParticipant;
+    state.startedAt = active.startedAt || Math.floor(Date.now() / 1000);
+    state.endedAt = active.endedAt || 0;
+    state.callSource = active.source || 'standalone';
+    state.callRefId = active.callRefId || '';
+    state.callStatus = active.callStatus || 'IN_PROGRESS';
+    state.cxoneMeta = active.cxoneMeta || {};
+    state.msgCounter = 0;
+    state.lastTurnSeq = 0;
+    state.pendingReplayTurns = Array.isArray(active.turns) ? active.turns : [];
+    state.replayedConversationName = '';
+
+    if (state.callSource === 'cxone') {
+      els.chatPanel.classList.add('collapsed');
+      els.toggleChatBtn.textContent = 'Chat';
+    }
+
+    renderCallBanner();
+    updateTimerDisplay();
+    els.transcriptStrip.replaceChildren();
+    state.pendingReplayTurns.forEach(function (t) {
+      appendTranscriptRow(t.role, t.text);
+      if (t.seq && t.seq > state.lastTurnSeq) {
+        state.lastTurnSeq = t.seq;
+      }
+    });
+
+    if (!isInitialBoot) {
+      if (prevProfile !== state.profileName) {
+        initConnectorForActiveProfile();
+        window.setTimeout(function () {
+          if (!state.connectorInitialized) {
+            state.connectorInitialized = true;
+            broadcastActiveConversation();
+          }
+        }, 600);
+      } else {
+        broadcastActiveConversation();
+      }
+      if (state.callSource === 'cxone') {
+        setStatus('Attached to live CXone call (' + state.callRefId + ')', 'ready');
+      }
+    }
+  }
+
+  async function pollActiveCall() {
+    if (!state.sessionToken || state.busy) {
+      return;
+    }
+    try {
+      const url =
+        '/api/conversations/active?agentUser=' +
+        encodeURIComponent(state.agentUser) +
+        '&sinceTurn=' +
+        encodeURIComponent(String(state.lastTurnSeq));
+      const active = await apiRequest('GET', url);
+      if (!active || !active.active || !active.conversationName) {
+        return;
+      }
+
+      if (active.conversationName !== state.conversationName) {
+        const full = await apiRequest(
+          'GET',
+          '/api/conversations/active?agentUser=' +
+            encodeURIComponent(state.agentUser) +
+            '&sinceTurn=0'
+        );
+        if (full && full.active) {
+          attachToServerCall(full, false);
+        }
+        return;
+      }
+
+      if (active.callStatus !== state.callStatus || active.endedAt !== state.endedAt) {
+        state.callStatus = active.callStatus || state.callStatus;
+        state.endedAt = active.endedAt || state.endedAt;
+        state.cxoneMeta = active.cxoneMeta || state.cxoneMeta;
+        renderCallBanner();
+        updateTimerDisplay();
+        if (state.callStatus === 'ENDED') {
+          setStatus('Call ended (' + state.callRefId + ') — ready for wrap-up', 'ready');
+        }
+      }
+
+      const newTurns = Array.isArray(active.turns) ? active.turns : [];
+      if (newTurns.length > 0) {
+        newTurns.forEach(function (t) {
+          if (t.seq && t.seq <= state.lastTurnSeq) {
+            return;
+          }
+          appendTranscriptRow(t.role, t.text);
+          dispatchTurnEvents(t.role, t.participant, t.text, t.response || {});
+          if (t.seq && t.seq > state.lastTurnSeq) {
+            state.lastTurnSeq = t.seq;
+          }
+        });
+        setStatus('Live guidance updated from call stream', 'ready');
+      }
+    } catch (_) {}
+  }
+
   async function pollServiceNowTabs() {
     if (!state.sessionToken) {
       return;
@@ -279,65 +457,109 @@
           await ingestTabsIntoConversation(incoming);
         }
       }
-    } catch (_) {
-      // Transient polling errors are non-fatal.
-    }
+    } catch (_) {}
   }
 
-  async function startNewConversation() {
+  async function answerQueueCall() {
     if (state.busy) {
       return;
     }
     state.busy = true;
     els.sendBtn.disabled = true;
-    els.newCallBtn.disabled = true;
+    els.answerQueueBtn.disabled = true;
     els.profileSelect.disabled = true;
 
     try {
       if (state.conversationName) {
-        await apiJson('/api/conversations/complete', {
-          conversationName: state.conversationName,
-        }).catch(function () {});
         mountFreshCompanionElement();
       }
-
+      state.syncedTabs.clear();
+      state.activeTabKey = '';
+      renderSyncedTabs();
       els.transcriptStrip.replaceChildren();
-      setStatus('Creating Dialogflow conversation...', 'loading');
+      setStatus('Picking up call from queue & loading IVR context...', 'loading');
 
-      const created = await apiJson('/api/conversations/start', {
-        profileKey: state.profileKey,
+      const ans = await apiJson('/api/cxone/calls/answer', {
         agentUser: state.agentUser,
+        profileKey: state.profileKey,
+        source: 'queue_pickup',
+        clearTabs: true,
+        omniQueue: 'Employer-MultiPlatform-Tier1',
+        employerGroup: 'Apex Health Corp (WEX / FTPS / CYC)',
+        pindropRisk: 'Low',
+        ivrAuthStatus: 'Partial (ZIP Verified in IVR)',
+        highAuthStatus: 'Required before account disclosure',
+        ivrSummary: 'Caller selected HSA Card, FSA Claim Denial, and Commuter Account menu in IVR.',
       });
-      state.conversationName = created.conversationName;
-      state.profileName = created.conversationProfileName || state.profileName;
-      state.endUserParticipant = created.endUserParticipant;
-      state.humanAgentParticipant = created.humanAgentParticipant;
-      state.startedAt = created.startedAt || Math.floor(Date.now() / 1000);
+
+      state.conversationName = ans.conversationName;
+      state.profileName = ans.conversationProfileName || state.profileName;
+      state.endUserParticipant = ans.endUserParticipant;
+      state.humanAgentParticipant = ans.humanAgentParticipant;
+      state.startedAt = ans.startedAt || Math.floor(Date.now() / 1000);
+      state.endedAt = 0;
+      state.callSource = 'queue_pickup';
+      state.callRefId = ans.callRefId || '';
+      state.callStatus = 'IN_PROGRESS';
+      state.cxoneMeta = ans.cxoneMeta || {};
       state.msgCounter = 0;
+      state.lastTurnSeq = 0;
       state.pendingReplayTurns = [];
       state.replayedConversationName = '';
-      updateTimerDisplay();
 
-      broadcastActiveConversation();
-
-      if (state.syncedTabs.size > 0) {
-        await ingestTabsIntoConversation(Array.from(state.syncedTabs.values()));
-      } else {
-        setStatus('Live conversation active — open ServiceNow tabs to sync context', 'ready');
+      const tabReset = await apiRequest(
+        'GET',
+        '/api/servicenow/tab-context?agentUser=' + encodeURIComponent(state.agentUser) + '&since=0'
+      ).catch(function () {
+        return null;
+      });
+      if (tabReset && typeof tabReset.seq === 'number') {
+        state.lastPollSeq = tabReset.seq;
       }
+
+      renderCallBanner();
+      updateTimerDisplay();
+      broadcastActiveConversation();
+      setStatus('Call answered (' + state.callRefId + ') — open WEX, FTPS, or CYC tabs in ServiceNow', 'ready');
     } catch (err) {
-      setStatus('Error starting conversation: ' + err.message, 'error');
+      setStatus('Error answering call: ' + err.message, 'error');
     } finally {
       state.busy = false;
       els.sendBtn.disabled = false;
-      els.newCallBtn.disabled = false;
+      els.answerQueueBtn.disabled = false;
       els.profileSelect.disabled = false;
     }
   }
 
+  async function endActiveCall() {
+    if (state.busy || !state.conversationName || state.callStatus === 'ENDED') {
+      return;
+    }
+    state.busy = true;
+    els.endCallBtn.disabled = true;
+    setStatus('Ending call and finalizing wrap-up...', 'loading');
+    try {
+      await apiJson('/api/cxone/calls/end', { agentUser: state.agentUser });
+      state.callStatus = 'ENDED';
+      state.endedAt = Math.floor(Date.now() / 1000);
+      renderCallBanner();
+      updateTimerDisplay();
+      setStatus('Call ended (' + state.callRefId + ') — wrap-up ready. Click Answer Call for next caller.', 'ready');
+    } catch (err) {
+      setStatus('End call error: ' + err.message, 'error');
+    } finally {
+      state.busy = false;
+      els.endCallBtn.disabled = false;
+    }
+  }
+
+  async function startNewConversation() {
+    await answerQueueCall();
+  }
+
   async function sendTurn(role, text) {
     const trimmed = text.trim();
-    if (!trimmed || state.busy || !state.conversationName) {
+    if (!trimmed || state.busy || !state.conversationName || state.callStatus === 'ENDED') {
       return;
     }
     state.busy = true;
@@ -349,13 +571,16 @@
         role === 'END_USER' ? state.endUserParticipant : state.humanAgentParticipant;
       appendTranscriptRow(role, trimmed);
 
-      const response = await apiJson('/api/conversations/message', {
+      const res = await apiRequestWithMeta('POST', '/api/conversations/message', {
         participant: participant,
         text: trimmed,
       });
+      const seqHeader = parseInt(res.headers.get('X-Turn-Seq') || '0', 10);
+      if (seqHeader > state.lastTurnSeq) {
+        state.lastTurnSeq = seqHeader;
+      }
 
-      dispatchTurnEvents(role, participant, trimmed, response);
-
+      dispatchTurnEvents(role, participant, trimmed, res.payload);
       setStatus('Guidance updated from Companion Agent', 'ready');
     } catch (err) {
       setStatus('Turn failed: ' + err.message, 'error');
@@ -385,7 +610,14 @@
       if (text) {
         els.speakerRole.value = 'HUMAN_AGENT';
         els.chatInput.value = String(text);
-        els.chatInput.focus();
+        if (els.chatPanel.classList.contains('collapsed') && state.callSource === 'cxone') {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(String(text)).catch(function () {});
+          }
+          setStatus('Suggested reply copied (speak into CXone or open Chat to send)', 'ready');
+        } else {
+          els.chatInput.focus();
+        }
       }
     }
 
@@ -500,8 +732,12 @@
       await startNewConversation();
     });
 
-    els.newCallBtn.addEventListener('click', function () {
-      startNewConversation();
+    els.answerQueueBtn.addEventListener('click', function () {
+      answerQueueCall();
+    });
+
+    els.endCallBtn.addEventListener('click', function () {
+      endActiveCall();
     });
 
     els.chatForm.addEventListener('submit', function (evt) {
@@ -524,26 +760,15 @@
 
       const active = await apiRequest(
         'GET',
-        '/api/conversations/active?agentUser=' + encodeURIComponent(state.agentUser)
+        '/api/conversations/active?agentUser=' +
+          encodeURIComponent(state.agentUser) +
+          '&sinceTurn=0'
       ).catch(function () {
         return { active: false };
       });
 
       if (active && active.active && active.conversationName) {
-        state.profileKey = active.profileKey || state.profileKey;
-        state.profileName = active.conversationProfileName || state.profileName;
-        els.profileSelect.value = state.profileKey;
-        state.conversationName = active.conversationName;
-        state.endUserParticipant = active.endUserParticipant;
-        state.humanAgentParticipant = active.humanAgentParticipant;
-        state.startedAt = active.startedAt || Math.floor(Date.now() / 1000);
-        state.pendingReplayTurns = Array.isArray(active.turns) ? active.turns : [];
-        state.replayedConversationName = '';
-        updateTimerDisplay();
-        els.transcriptStrip.replaceChildren();
-        state.pendingReplayTurns.forEach(function (t) {
-          appendTranscriptRow(t.role, t.text);
-        });
+        attachToServerCall(active, true);
       }
 
       setStatus('Loading Google Agent Assist UI Modules...', 'loading');
@@ -566,13 +791,19 @@
       if (active && active.active && active.conversationName) {
         broadcastActiveConversation();
         if (!state.pendingReplayTurns.length) {
-          setStatus('Resumed active call after refresh', 'ready');
+          setStatus(
+            state.callSource === 'cxone'
+              ? 'Attached to CXone call (' + state.callRefId + ')'
+              : 'Resumed active call after refresh',
+            'ready'
+          );
         }
       } else {
         await startNewConversation();
       }
       await pollServiceNowTabs();
       window.setInterval(pollServiceNowTabs, 1500);
+      window.setInterval(pollActiveCall, 1500);
     } catch (err) {
       setStatus('Initialization failed: ' + err.message, 'error');
     }
