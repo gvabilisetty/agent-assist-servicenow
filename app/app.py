@@ -462,6 +462,8 @@ def _append_active_call_turn(
     response_obj: dict,
     role_override: str = "",
     conv_name_hint: str = "",
+    hidden: bool = False,
+    tab_label: str = "",
 ) -> int:
   now = int(time.time())
   with _tab_lock:
@@ -481,18 +483,86 @@ def _append_active_call_turn(
         )
         rec["turnSeq"] = int(rec.get("turnSeq", 0)) + 1
         seq = rec["turnSeq"]
-        rec["turns"].append({
+        turn_entry = {
             "seq": seq,
             "role": role,
             "participant": resolved_participant,
             "text": text,
             "response": response_obj,
-        })
+        }
+        if hidden:
+          turn_entry["hidden"] = True
+        if tab_label:
+          turn_entry["tabLabel"] = tab_label
+        rec["turns"].append(turn_entry)
         if len(rec["turns"]) > MAX_TURNS_PER_CALL:
           rec["turns"] = rec["turns"][-MAX_TURNS_PER_CALL:]
         rec["updatedAt"] = now
         return seq
   return 0
+
+
+def _schedule_tab_context_refresh(agent_user: str, tab_entry: dict) -> bool:
+  """Silently triggers a Companion Agent refresh in the background when a ServiceNow tab opens mid-call."""
+  now = time.time()
+  tab_key = tab_entry.get("tabKey", "")
+  with _tab_lock:
+    rec = _active_call_store.get(agent_user)
+    if not rec or rec.get("callStatus") != "IN_PROGRESS":
+      return False
+    has_real_turn = any(not t.get("hidden") for t in rec.get("turns", []))
+    if not has_real_turn:
+      return False
+    last_key = rec.get("lastAutoRefreshKey", "")
+    last_at = float(rec.get("lastAutoRefreshAt", 0.0))
+    if last_key == tab_key and (now - last_at) < 12.0:
+      return False
+    rec["lastAutoRefreshKey"] = tab_key
+    rec["lastAutoRefreshAt"] = now
+    conv_name = rec["conversationName"]
+    ha_participant = rec["humanAgentParticipant"]
+
+  platform = tab_entry.get("platform", "")
+  rec_id = tab_entry.get("recordId") or tab_entry.get("tabType") or "Record"
+  tab_label = f"[{platform}] {rec_id}" if platform else rec_id
+  nudge_text = (
+      f"[ServiceNow workspace update: Advocate just opened {tab_entry.get('tabType', 'Record')} "
+      f"({rec_id}). Immediately update your guidance and suggested reply with the exact "
+      f"balances, transactions, Faro card statuses, or claim denial codes from all synced "
+      f"ServiceNow tabs — while still enforcing the mandatory Name + DOB identity gate if "
+      f"the caller has not yet explicitly provided their full name and date of birth.]"
+  )
+
+  def _worker() -> None:
+    try:
+      payload = json.dumps({
+          "textInput": {
+              "text": nudge_text,
+              "languageCode": "en-US",
+          }
+      }).encode("utf-8")
+      status, raw, _ = _call_dialogflow(
+          "POST", f"v2beta1/{ha_participant}:analyzeContent", payload
+      )
+      if status >= 400:
+        logger.warning("Auto tab-refresh AnalyzeContent returned HTTP %s", status)
+        return
+      parsed = json.loads(raw.decode("utf-8"))
+      _append_active_call_turn(
+          ha_participant,
+          nudge_text,
+          parsed,
+          role_override="HUMAN_AGENT",
+          conv_name_hint=conv_name,
+          hidden=True,
+          tab_label=tab_label,
+      )
+      logger.info("Auto-refreshed Companion Agent guidance for %s", tab_label)
+    except Exception:
+      logger.exception("Auto tab-refresh failed for %s", tab_label)
+
+  threading.Thread(target=_worker, daemon=True).start()
+  return True
 
 
 def _clear_active_call_by_name(conv_name: str) -> None:
@@ -980,22 +1050,27 @@ def receive_servicenow_tab_context():
   seq = _record_agent_tab(agent_user, tab_entry)
 
   ingested_direct = False
+  auto_refreshed = False
   active = _get_active_call(agent_user)
   if active and active.get("callStatus") == "IN_PROGRESS":
     st, _ = _ingest_tabs_to_dialogflow(active["conversationName"], [tab_entry])
     ingested_direct = st < 400
+    if ingested_direct:
+      auto_refreshed = _schedule_tab_context_refresh(agent_user, tab_entry)
 
   logger.info(
-      "Received ServiceNow tab push tabKey=%s seq=%d ingestedDirect=%s",
+      "Received ServiceNow tab push tabKey=%s seq=%d ingestedDirect=%s autoRefreshed=%s",
       tab_entry["tabKey"],
       seq,
       ingested_direct,
+      auto_refreshed,
   )
   return jsonify({
       "accepted": True,
       "seq": seq,
       "tabKey": tab_entry["tabKey"],
       "ingestedDirect": ingested_direct,
+      "autoRefreshed": auto_refreshed,
   })
 
 

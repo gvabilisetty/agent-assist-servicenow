@@ -219,21 +219,23 @@
     });
   }
 
-  function dispatchTurnEvents(role, participant, text, response) {
+  function dispatchTurnEvents(role, participant, text, response, hidden) {
     state.msgCounter += 1;
     const msgObj = (response && response.message) || {};
     const msgName =
       msgObj.name || state.conversationName + '/messages/local-' + state.msgCounter;
 
-    dispatchBusEvent('new-message-received', {
-      name: msgName,
-      content: text,
-      languageCode: 'en-US',
-      participant: participant,
-      participantRole: role,
-      createTime: msgObj.createTime || new Date().toISOString(),
-      sendTime: msgObj.sendTime || new Date().toISOString(),
-    });
+    if (!hidden) {
+      dispatchBusEvent('new-message-received', {
+        name: msgName,
+        content: text,
+        languageCode: 'en-US',
+        participant: participant,
+        participantRole: role,
+        createTime: msgObj.createTime || new Date().toISOString(),
+        sendTime: msgObj.sendTime || new Date().toISOString(),
+      });
+    }
 
     dispatchBusEvent('analyze-content-response-received', {
       conversationName: state.conversationName,
@@ -257,7 +259,7 @@
     state.pendingReplayTurns = [];
     window.setTimeout(function () {
       turns.forEach(function (t) {
-        dispatchTurnEvents(t.role, t.participant, t.text, t.response || {});
+        dispatchTurnEvents(t.role, t.participant, t.text, t.response || {}, !!t.hidden);
         if (t.seq && t.seq > state.lastTurnSeq) {
           state.lastTurnSeq = t.seq;
         }
@@ -354,7 +356,9 @@
     updateTimerDisplay();
     els.transcriptStrip.replaceChildren();
     state.pendingReplayTurns.forEach(function (t) {
-      appendTranscriptRow(t.role, t.text);
+      if (!t.hidden) {
+        appendTranscriptRow(t.role, t.text);
+      }
       if (t.seq && t.seq > state.lastTurnSeq) {
         state.lastTurnSeq = t.seq;
       }
@@ -419,17 +423,28 @@
 
       const newTurns = Array.isArray(active.turns) ? active.turns : [];
       if (newTurns.length > 0) {
+        let lastTabLabel = '';
+        let hasVisibleTurn = false;
         newTurns.forEach(function (t) {
           if (t.seq && t.seq <= state.lastTurnSeq) {
             return;
           }
-          appendTranscriptRow(t.role, t.text);
-          dispatchTurnEvents(t.role, t.participant, t.text, t.response || {});
+          if (!t.hidden) {
+            hasVisibleTurn = true;
+            appendTranscriptRow(t.role, t.text);
+          } else if (t.tabLabel) {
+            lastTabLabel = t.tabLabel;
+          }
+          dispatchTurnEvents(t.role, t.participant, t.text, t.response || {}, !!t.hidden);
           if (t.seq && t.seq > state.lastTurnSeq) {
             state.lastTurnSeq = t.seq;
           }
         });
-        setStatus('Live guidance updated from call stream', 'ready');
+        if (lastTabLabel && !hasVisibleTurn) {
+          setStatus('Auto-updated guidance for ' + lastTabLabel, 'ready');
+        } else {
+          setStatus('Live guidance updated from call stream', 'ready');
+        }
       }
     } catch (_) {}
   }
